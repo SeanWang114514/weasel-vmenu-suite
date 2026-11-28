@@ -8,6 +8,9 @@
 #   2. v → 4 进入「原符号模式」后，处理器完全放行，v 恢复原版行为
 #      （例如接着按 2 得到 v2 的「二」变体、按 a 得到 ā á ǎ à）。
 patch:
+  key_binder/bindings/+:
+    - { when: always, accept: "Shift+space", toggle: full_shape }
+
   # 1) 处理器：v 菜单按键拦截必须排在 speller / selector 之前
   engine/processors:
     - lua_processor@*menu_processor
