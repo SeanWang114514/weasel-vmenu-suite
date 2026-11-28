@@ -151,7 +151,7 @@ local function is_vmenu(code)
 end
 
 -- 分析阶段：全部包在 pcall 里；缓冲结果放在外部 st 里，出错也能原样放出
-local function analyze(input, env, st)
+local function analyze(next_candidate, env, st)
   if data == nil then return nil end
   local ok, code = pcall(function() return env.engine.context.input end)
   if not ok or type(code) ~= "string" or not code:match("^[a-z][a-z']*$")
@@ -170,7 +170,7 @@ local function analyze(input, env, st)
   if not ok_b or bucket == nil then return nil end
 
   -- 缓冲候选（够 BUFFER_CAP 就停，后面的走原样透传）
-  for cand in input:iter() do
+  for cand in next_candidate do
     st.n = st.n + 1
     st.buf[st.n] = cand
     if st.n >= BUFFER_CAP then break end
@@ -221,14 +221,21 @@ local function analyze(input, env, st)
 end
 
 function M.func(input, env)
+  local iter, state, current = input:iter()
+  local function next_candidate()
+    if not iter then return nil end
+    current = iter(state, current)
+    if current == nil then iter = nil end
+    return current
+  end
   local st = { buf = {}, n = 0 }
-  local ok, plan = pcall(analyze, input, env, st)
+  local ok, plan = pcall(analyze, next_candidate, env, st)
   if not ok or plan == nil or not plan.promote then
     -- 无上下文 / 无数据 / 没有候选过线 / 中途出错：缓冲的按原顺序放，再放后续
     for i = 1, st.n do
       yield(st.buf[i])
     end
-    for cand in input:iter() do
+    for cand in next_candidate do
       yield(cand)
     end
     return
@@ -242,7 +249,7 @@ function M.func(input, env)
       yield(c)
     end
   end
-  for cand in input:iter() do
+  for cand in next_candidate do
     yield(cand)
   end
 end
