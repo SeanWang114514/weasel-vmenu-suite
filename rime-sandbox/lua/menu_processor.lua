@@ -92,6 +92,12 @@ local function handle(key, env)
 
   if key:release() then return 2 end
 
+  -- Plain digits and Enter belong to the host when there is no composition.
+  if cur == "" and prefix_l == "" and
+      (repr:match("^%d$") or repr:match("^KP_%d$") or repr == "Return" or repr == "KP_Enter") then
+    return 2
+  end
+
   -- [防误触] 两次按键之间的间隔太短 → 吞掉本次按键。
   --   用户诉求（原话）：「在极短的人类几乎无法达到的时间内无法连续按下两个键」。
   --   原理：记录上一次按键的时间戳（os.clock），如果距今 < 阈值就 return 1（吞掉）。
