@@ -3,6 +3,32 @@
 -- 整个处理体用 pcall 包裹：任何异常都退化为「不处理」，绝不阻塞输入。
 local core = require("vmenu_core")
 
+-- [第二十五轮·问题5 关联] ASCII 标点键名（librime KeyEvent::repr 的 X keysym 名，
+-- 见 librime key_table.cc 的 key_names 表：`.` → period、`,` → comma、`?` → question …）。
+-- 纯数字编码输入时这些键必须**先把数字原样上屏**再放行（见数字分支里的
+-- 「数字标点先上屏」）：候选栏现在始终有一条「常用语预览」，librime 的 punctuator
+-- 提交的是「当前选中的候选」，不拦的话 `13` + `.` 会把整条常用语打出去。
+local PUNCT_KEYS = {
+  exclam = true, quotedbl = true, numbersign = true, dollar = true,
+  percent = true, ampersand = true, apostrophe = true, quoteright = true,
+  parenleft = true, parenright = true, asterisk = true, comma = true,
+  period = true, slash = true, colon = true, semicolon = true,
+  less = true, greater = true, question = true, at = true,
+  bracketleft = true, backslash = true, bracketright = true,
+  asciicircum = true, underscore = true, grave = true,
+  braceleft = true, bar = true, braceright = true, asciitilde = true,
+}
+
+-- 三个「数字分隔符」标点（rime_ice 的 punctuator/digit_separators: ",.:"）：
+-- {ASCII 原字符, 半角/全角成形文本}。这三个在空输入下会走 librime 的
+-- ConvertDigitSeparator（读提交历史），纯数字上屏后放行它会留下 ".1" 这种
+-- 组合垃圾 —— 所以数字编码场景里由我们把「数字+标点」一次算好上屏（见数字分支）。
+local DIGIT_SEP_PUNCT = {
+  period = { ".", "。" },
+  comma  = { ",", "，" },
+  colon  = { ":", "：" },
+}
+
 -- [诊断·分段耗时] 由最外层包装函数在每次按键前置空/新建，handle 在关键分段打点。
 -- 只有整键 ≥5ms 时才会被拼进日志（限速 1 条/秒），平时只是几次 os.clock 调用（µs 级）。
 local PH = nil
@@ -18,12 +44,13 @@ local function is_more_key(repr)
   return repr == "m" or repr == "plus"
 end
 
--- 「这个输入是不是 v 功能」：菜单 v / 剪贴板 vclip / 快捷输入 vqi / 常用语 vfav / 设置 vset…
--- 用来把「退格 = 整条取消」的作用范围限制在 v 功能里，不影响普通打字和原符号编码。
+-- 「这个输入是不是 v 功能」：菜单 v / 剪贴板 vclip / 快捷输入 vqi / 常用语 vfav / 设置 vset… / 符号面板 vpick
+-- 用来把「退格 = 整条取消」「空格/回车不泄内部编码」的作用范围限制在 v 功能里。
 local function is_v_func(s)
   if s == "v" then return true end
   return s:sub(1, 5) == "vclip" or s:sub(1, 3) == "vqi"
     or s:sub(1, 4) == "vfav" or s:sub(1, 4) == "vset"
+    or s:sub(1, 5) == "vpick"
 end
 
 local function is_back_key(repr)
@@ -173,8 +200,10 @@ local function handle(key, env)
   --   ② 已经延长不了（例如 131 之后再按 3）→ **不再交给选字键去选候选**（否则会把整条
   --      常用语直接打出去），而是把「已输入的数字 + 这个数字」原样上屏 = 正常地加在后面；
   --   ③ 符号键（- = +）→ 先把已输入的数字上屏，再插入符号（13 + - → 13-）；
-  --      其它符号不用管：数字本身已经占候选第 1 位（menu_filter.lua），方案自己的标点处理
-  --      提交的就是「当前选中的候选」= 那串数字，同样会得到「13。」这种结果；
+  --      其它标点（. , ? …）也要先拦下来把数字上屏（见下面「数字标点先上屏」）——
+  --      第二十一轮删掉 digit_cand 之后旧注释「数字占候选第 1 位所以标点提交数字」
+  --      已经不成立：第二十五轮起候选栏有「常用语预览」，punctuator 提交的
+  --      「当前选中的候选」会变成整条常用语，必须由这里先斩断。
   --   ④ 回车仍然是**唯一**把整条常用语上屏的按键（见下面的 Return 分支）。
   -- 放在最前面的原因：下面的翻页分支会把 `-`/`=` 吃掉（第二十轮已收窄，但数字编码这条
   -- 路径必须优先），而「- 插不进去」正是用户报的问题。
@@ -216,6 +245,50 @@ local function handle(key, env)
       local ok_pre2, is_pre2 = pcall(core.digit_prefix, cur)
       if ok_pre2 and is_pre2 then
         return 1  -- 吞掉空格，不做任何事
+      end
+    end
+    -- [第二十五轮·问题5 关联] 纯数字编码 + 标点：先把数字原样上屏，标点再交给原方案。
+    -- 使用说明 372 行：`13` 再按 `.` → `13。`（先上屏数字，再插符号）。
+    -- 为什么必须拦：候选栏现在始终有一条「常用语预览」（问题3/5 的修复），
+    -- librime 的 punctuator 提交的是**当前选中的候选**（punctuator.cc →
+    -- ConfirmUniquePunct → ConfirmCurrentSelection → OnSelect → _auto_commit →
+    -- Context::Commit → Composition::GetCommitText 取第 1 段的选中候选）——
+    -- 不拦的话上屏的会是整条常用语 `13122500717。` 而不是 `13。`
+    -- （第二十轮 digit_cand 还在时靠「数字候选占第 1 位」侥幸正确，
+    --   二十一轮删掉后当时候选栏是空的也没炸，第五轮预览一上就必然炸）。
+    -- 分两种放法：
+    --   ① `,` `.` `:`（方案 punctuator/digit_separators: ",.:"）：**数字+标点一起算好上屏**、
+    --      吞掉按键。原因：先把数字上屏再放行标点的话，librime 会走 ConvertDigitSeparator
+    --      （提交历史里上一条是「数字 raw」→ is_after_number 命中 → PushInput 后 Forward），
+    --      标点留在输入框里组成 ".1" 这种垃圾，后续数字再从它身上撞出一串错字（实测回归）。
+    --      半角/全角两种形状下这三个的成形文本相同（rime_ice：`，。：`），ascii_punct 开着才用原字符。
+    --   ② 其余标点（? ! < > / …）：数字先上屏、清空输入，然后 return 2 放行 ——
+    --      punctuator 在**空输入**下走通用路径（ConvertDigitSeparator 只认上面三个），
+    --      正常确认候选插入全角标点 → `13？`。
+    -- 回车不受影响（CommitRawInput 先弹掉未确认段，落回的是字面数字），
+    -- `-`/`=`/`+` 上面的 sym 分支已经先返回，也走不到这里。
+    if cur ~= "" and cur:match("^%d+$") and PUNCT_KEYS[repr] then
+      local sep = DIGIT_SEP_PUNCT[repr]
+      if sep then
+        local ok_a, ascii = pcall(function() return ctx:get_option("ascii_punct") end)
+        local text = (ok_a and ascii) and sep[1] or sep[2]
+        local ok_pd = pcall(function()
+          env.engine:commit_text(cur .. text)
+          ctx:clear()
+        end)
+        if ok_pd then
+          core.debug_log("[vmenu] 数字标点一起上屏 <" .. cur .. text .. ">")
+          return 1
+        end
+      else
+        local ok_pd = pcall(function()
+          env.engine:commit_text(cur)
+          ctx:clear()
+        end)
+        if ok_pd then
+          core.debug_log("[vmenu] 数字标点先上屏数字 <" .. cur .. " " .. tostring(repr) .. ">")
+          return 2
+        end
       end
     end
   end
@@ -314,7 +387,9 @@ local function handle(key, env)
     if ok_c and cand and type(cand.text) == "string" and cand.text ~= "" then
       text = cand.text
     end
-    if core.is_list_code(cur) and text then
+    -- 列表型回车 = 上屏高亮条目；符号面板（vpick）同样 —— 回车在小栏里就是
+    -- 「上屏这个符号」（大栏行的回车被服务端补丁拦下切栏，到不了这里）。
+    if (core.is_list_code(cur) or core.is_pick_code(cur)) and text then
       local ok_commit = pcall(function()
         env.engine:commit_text(text)
         ctx:clear()
@@ -326,6 +401,53 @@ local function handle(key, env)
     end
     core.debug_log("[vmenu] 回车取消（不提交内部编码） <" .. cur .. ">")
     return 1
+  end
+
+  -- ===== [第二十六轮] 数字常用语编码：**可且仅可用回车输入** =====
+  -- 用户诉求（原话）：「并且可且仅可用回车输入」。
+  -- 背景：打满 3 位后候选栏里有一条「常用语」预览（menu_filter 那个 vfav 候选），
+  --   而 librime 的选字键 / 标点 / 空格都会去提交「当前选中的候选」，
+  --   于是除了回车之外，还有一串键能把它打出去 —— 必须在这里一一堵死。
+  -- 字母编码不走这条（用户明确「只改数字，字母保持原样」），所以全程 `^%d+$` 限定。
+  -- 逐键说明：
+  --   ① 数字键：能延伸编码的已在上面 digit 分支并入输入框；延伸不了的会落到
+  --      selector 去「选字」—— 数字编码态下候选栏第一位就是那条常用语预览，
+  --      于是按 3 会把常用语打出去。这里拦下：先把已输入的数字原样上屏、再把这个
+  --      数字当作普通输入接在后面（13 + 5 → `135`），符合「数字要能正常连打」。
+  --   ② 空格：原来已有拦截，但它回落到 selector 的那条路径仍然会提交候选；
+  --      这里统一改成「纯数字编码态一律吞掉空格」，只剩回车能上屏整条常用语。
+  --   ③ 标点（PUNCT_KEYS）：上面的分支已经把 `, . :` 等做成了「数字+标点」一起上屏，
+  --      走到这里说明是别的情况，同样不允许它去提交候选。
+  -- 注意：这一整段必须在**竖线以下**的翻页 / 方格分支之前，否则 `-` `=` `+` 会被
+  --   当翻页键先吃掉（第二十轮的老坑），也与上面 digit 分支的优先级保持一致。
+  if cur ~= "" and cur:match("^%d+$") and not core.mode_of(cur) then
+    -- ① 数字键：不是编码前缀时，把数字接在已输入内容后面（绝不选候选）
+    if repr:match("^%d$") then
+      local ok_c = pcall(function()
+        env.engine:commit_text(cur .. repr)
+        ctx:clear()
+      end)
+      if ok_c then
+        core.debug_log("[vmenu] 数字编码后再按数字：原样上屏 <" .. cur .. repr .. ">")
+        return 1
+      end
+    end
+    -- ② 空格：吞掉，不提交常用语预览
+    if repr == "space" then
+      core.debug_log("[vmenu] 数字编码态吞掉空格（只认回车） <" .. cur .. ">")
+      return 1
+    end
+    -- ③ 其余标点：数字先原样上屏，按键再交回原方案（标点照常插入）
+    if PUNCT_KEYS[repr] then
+      local ok_c = pcall(function()
+        env.engine:commit_text(cur)
+        ctx:clear()
+      end)
+      if ok_c then
+        core.debug_log("[vmenu] 数字编码态标点：先上屏数字 <" .. cur .. ">")
+        return 2
+      end
+    end
   end
 
   -- [第二十二轮] 收藏编码「打完 + 回车」= 直接调用收藏内容。
@@ -354,6 +476,35 @@ local function handle(key, env)
         return 1
       end
     end
+
+    -- ★ [第二十七轮修复] 数字**没打满**时按回车 = 换行，不是「提交候选」。
+    --
+    --   用户报障（原话）：「再输入数字的时候如果这个数字正好是常用字里的数字的话
+    --   它会按下回车它会不直接显示…必须要按两次回车它才能正常进入回车的功能」。
+    --
+    --   为什么会这样：数字编码 `131` 存在，于是按 `1` 就被上面那段
+    --   `digit_prefix` 并进了 composition（输入框非空）。此时按回车：
+    --     · 上面的 `fav_exact("1")` **不命中**（`1` 不是完整编码，是前缀）；
+    --     · 于是这条 Return 落到 librime 的 `express_editor`，
+    --       它把 Return 绑到 `Editor::CommitRawInput` → 把输入框里的 `1`
+    --       **原样上屏**，而不是插入换行。
+    --   用户看到的就是「第一次回车没换行（只把 1 打出去了），要按两次」。
+    --   （同理 `13`：第一次回车打出 `13`，第二次才换行。）
+    --
+    --   修法：既然已经确定「不是完整编码」，回车就不该有任何「提交」语义 ——
+    --   把已输入的数字原样上屏、清空 composition，然后把回车**放行**给应用
+    --   （`return 2`）。应用收到的是「光标处插入 1 + 换行」，正是用户要的。
+    --   注意必须 `return 2` 而不是 `return 1`：return 1 只是吞掉按键，换行就丢了。
+    if is_digit_code then
+      local ok_pre = pcall(function()
+        env.engine:commit_text(cur)
+        ctx:clear()
+      end)
+      if ok_pre then
+        core.debug_log("[vmenu] 数字未打满，回车=上屏数字并换行 <" .. cur .. ">")
+        return 2   -- 数字落盘 + 回车交给应用换行
+      end
+    end
   end
 
   -- 候选窗口展开/收起 + 加减号翻页。
@@ -366,7 +517,9 @@ local function handle(key, env)
   -- _VMenuListCode 做了同样的判断，两边一致）。
   local is_v_mode = core.is_v_code(cur)
   local v_list_mode = is_v_mode and core.is_list_code(cur)
-  if cur ~= "" and (not is_v_mode or v_list_mode) then
+  -- [符号面板] vpick 要和列表一样进「翻页 / 展开钉住」这块，但导航规则单独一支（下面）。
+  local pick_mode = is_v_mode and core.is_pick_code(cur)
+  if cur ~= "" and (not is_v_mode or v_list_mode or pick_mode) then
     -- 「+ 号下翻」：用户要求保留这个功能 —— 收起态一行只有 9 个候选（v 列表是 4 个），
     -- 按 + 把可见窗口后移一屏，配合 Weasel 标签槽的序号即可直接选词。
     -- rime 默认把 KP_Add 绑成 plus（只当标点、会直接上屏），所以必须在这里拦下来。
@@ -391,7 +544,8 @@ local function handle(key, env)
     --     其余情况（纯数字编码见上面的 digit 分支、cC / U / N / R 这些带大写或数字的前缀）
     --     一律放行：`-` 会走方案自己的标点处理 —— 那正是「先把已输入内容上屏、再插入符号」。
     local plain_pinyin = cur:match("^[a-z']+$") ~= nil
-    local page_keys_ok = v_list_mode or plain_pinyin
+    -- 符号面板也认 -/=/Page_Down 这套翻页键（用户在面板里翻符号页）。
+    local page_keys_ok = v_list_mode or pick_mode or plain_pinyin
     local is_next = (repr == "plus" or repr == "KP_Add")
       or (page_keys_ok and (repr == "equal" or repr == "KP_Equal"
         or repr == "Next" or repr == "Page_Down"))
@@ -409,7 +563,31 @@ local function handle(key, env)
       pcall(core.page_prev, ctx)
       return 1
     end
-    if v_list_mode then
+    if pick_mode then
+      -- ===== 符号面板（vpick）=====
+      -- 正常情况：大栏 ←/→、小栏网格导航、数字键 1-9、大栏行 ↑ 关窗，全部由
+      -- 服务端补丁（RimeWithWeasel.cpp 的 vpick 分支）处理，键根本不会走到这里。
+      -- 走到这里只有两种情况：
+      --   ① 补丁放行的整屏翻页键（小栏最后一行的 ↓、+ / -）→ 换生成器的页片；
+      --   ② 跑的是原版 server（没有补丁）→ 字母 / 数字 / 方向键一律吞掉，
+      --      绝不让它们污染纯 vpick 编码（否则 rime 会把它们拼进输入行）。
+      pcall(core.grid_lock, ctx)  -- 面板永远是展开栏（用户要求「默认开启展开栏」）
+      if repr == "Down" then
+        pcall(core.page_next, ctx)  -- 服务端在最后一行放行的 ↓ = 下一屏 36 个
+        return 1
+      end
+      if repr == "Up" or repr == "Left" or repr == "Right" then return 1 end
+      -- Esc 必须在 Lua 里显式清空输入：以前 return 2（放行）意味着这把键直接
+      -- 交给应用程序，rime 的取消动作根本不会执行 —— 实测面板关不掉。
+      -- 其它 v 菜单能关是因为它们一路 return 0，最后由 express_editor 吃掉 Esc；
+      -- 面板不赌后面的处理器链，直接 clear + 吞键，手感一致。
+      if repr == "Escape" or repr == "Esc" then
+        pcall(function() ctx:clear() end)
+        return 1
+      end
+      if repr:match("^%d$") or repr:match("^%a$") then return 1 end
+      return 1  -- 其余标点也吞掉：编码必须保持纯 vpick
+    elseif v_list_mode then
       -- ===== 剪贴板 / 常用语：固定 2 列 × 3 行，**永远是展开态** =====
       -- 用户要求「一行 2 个、默认显示 3 行、用正常候选词的逻辑选择（但拓展栏默认展开）」，
       -- 并补充「按上键不要收起，默认就是展开态」。所以：
@@ -450,6 +628,15 @@ local function handle(key, env)
       end)
       if ok_commit then return 1 end
     end
+    -- 同上（见上面第一处 Return 的详细注释）：数字没打满时回车 = 上屏数字 + 换行，
+    -- 不能让 librime 的 CommitRawInput 把回车吃掉（否则要按两次回车才换行）。
+    if cur:match("^%d+$") then
+      local ok_pre = pcall(function()
+        env.engine:commit_text(cur)
+        ctx:clear()
+      end)
+      if ok_pre then return 2 end
+    end
   end
 
   -- 注意：v 菜单里不拦截方向键；普通打字时上面的 grid_key 会接管方向键做网格导航
@@ -487,9 +674,18 @@ local function handle(key, env)
       pcall(core.grid_lock, ctx)
       return 1
     end
-    -- 第 5 项：原符号（第二次互换后在第 5 位）
-    -- 说明：原来的「文字设置」（vset 纯键盘设置）已去掉，vset* 代码保留但菜单进不去
+    -- [符号面板] 第 5 项：符号面板（用户要求「v 功能添加颜文字，v5……」）。
+    --   进入即锁定展开栏（默认开启，服务端的网格补丁以 vmenu_grid 为门槛）、页码归第 1 页；
+    --   之后大栏 ←/→、小栏网格导航、数字键全部由服务端补丁（RimeWithWeasel.cpp 的 vpick 分支）接管。
     if repr == "5" then
+      replace_input(ctx, "vpick")
+      pcall(core.grid_lock, ctx)
+      pcall(core.page_reset, ctx)
+      return 1
+    end
+    -- 第 6 项：原符号（原 v5 原样保留 —— 用户要求「原来的 v5 放到 v6」）。
+    -- 说明：原来的「文字设置」（vset 纯键盘设置）已去掉，vset* 代码保留但菜单进不去。
+    if repr == "6" then
       -- 还原原版 v 模式：输入回到 v，之后用户直接输入符号编码
       replace_input(ctx, "v")
       core.set_raw(ctx, true)
@@ -634,6 +830,17 @@ local SLOW_MS = 5
 return function(key, env)
   local t0 = os.clock()
   PH = {}
+  -- [探针·临时] P 行：本键进入处理器的时刻 + 键名 + 当前输入 + 光标位置
+  if core.PROBE then
+    local ok_k, krep = pcall(function() return key:repr() end)
+    local ok_c, cin = pcall(function() return env.engine.context.input end)
+    local ok_p, cpos = pcall(function() return env.engine.context.caret_pos end)
+    local ok_r, isrel = pcall(function() return key:release() end)
+    core.probe_log("P %s %s |%s| caret=%s",
+      (ok_r and isrel) and "REL" or "DOWN",
+      ok_k and tostring(krep) or "?", ok_c and tostring(cin) or "?",
+      ok_p and tostring(cpos) or "?")
+  end
   local ok, res = pcall(handle, key, env)
   local ph = PH
   PH = nil

@@ -14,8 +14,14 @@ M.WINDOW = 9          -- 管理/删除模式每屏条数，与 menu/page_size �
 -- [防误触] 两次按键之间的最小间隔（毫秒）。低于这个间隔的连续按键会被吞掉。
 -- 推荐值 30ms：人类最快打字速度 ≈ 200 WPM ≈ 300ms/键，30ms 远低于人类下限，
 -- 但能拦住键盘抖动、系统重复、手滑连击等误输入。
+-- ★★ [卡顿修复 · 2026-10-06] 下限从 10ms 提到 20ms。
+--   10ms 不是「人类几乎无法达到的间隔」，而是**键盘自动重复**的量级：按住退格 /
+--   方向键 / 字母时，Windows 的重复间隔可低至 ~31ms，键盘连击也常在 10ms 内 ——
+--   阈值定在 10ms 会把这些**真实输入**静默吃掉，表现为「打字丢字 / 明显卡顿」。
+--   20ms 仍远低于人类最快的连续按键（≈100ms），防误触的本意（拦抖动与手滑）不变，
+--   但不再误伤键盘重复。前端设置窗口的 MiMin 必须同步改成 20（Data.cs）。
 M.MISINPUT_DEFAULT = 30    -- 推荐值（ms）
-M.MISINPUT_MIN = 10        -- 允许的最小值（再小就没意义了）
+M.MISINPUT_MIN = 20        -- 允许的最小值（低于此值会误伤键盘自动重复）
 M.MISINPUT_MAX = 200       -- 允许的最大值（再大会影响正常打字）
 
 local raw_flag = false
@@ -39,15 +45,75 @@ M.DEBUG_LOG = true
 -- 默认 false：那是**每个按键一次文件写入**，排查「画面显示的顺序 / 选中的候选对不上」
 -- 这类问题时才临时改 true（配合 tools\verify-grid-digit.ps1）。
 M.DEBUG_CAND = false
+
+-- ★★ [卡顿修复 · 2026-10-06] debug_log 必须**限速 + 截断**。
+--   用户报障（原话）：「现在输入会有明显卡顿」。
+--   根因之一就是这里：debug_log 原来无条件「每个调用者每键一次 io.open/append/close」。
+--   取证（<Rime目录>\vmenu-debug.log 0.98 MB / 15701 行）：
+--       11654 条「放行组合键」  ← 每一个 Ctrl/Alt/Win 组合键都写盘
+--        1279 条「设置读盘」
+--         890 条「收藏读盘」
+--   其中「放行组合键」最要命：它在**按键放行的最早分支**上，Ctrl+C / Ctrl+V /
+--   Win 键（Ctrl+Meta_L）全都会走到，等于输入法每按一个非打字键都同步写一次磁盘。
+--   这三类都不是「异常事件」，而是**每次都会发生的正常事件**，写日志毫无诊断价值。
+--   现在做了三件事：
+--     ① debug_log 全局限速（同秒最多 1 条）+ 单文件 512KB 上限；
+--     ② 「放行组合键」改由 M.TRACE_KEYS 控制（默认关），不再每键写；
+--     ③ 文件到上限后直接停写：诊断日志绝不能因为涨大而拖慢打字。
+--   ★ 为什么必须限速而不能只靠调用方自律：debug_log 是对外公开的（各 lua 都调它），
+--     任何一个新增调用点都可能重新引入「每键一写」，限速是唯一的结构性保险。
+local _dbg_at = 0
+local DBG_MIN_GAP = 1.0            -- 秒：同一秒最多写 1 条
+local DBG_MAX_BYTES = 512 * 1024   -- 超过就不再写（正常排查足够，且永不会拖慢打字）
+local _dbg_size = nil
+
 local function debug_log(msg)
   if not M.DEBUG_LOG then return end
-  local f = io.open(user_dir() .. "/vmenu-debug.log", "a")
+  local now = os.clock()
+  if now - _dbg_at < DBG_MIN_GAP then return end
+  _dbg_at = now
+  local path = user_dir() .. "/vmenu-debug.log"
+  if _dbg_size == nil then
+    local probe = io.open(path, "r")
+    if probe then
+      _dbg_size = probe:seek("end") or 0
+      probe:close()
+    else
+      _dbg_size = 0
+    end
+  end
+  if _dbg_size > DBG_MAX_BYTES then return end
+  local f = io.open(path, "a")
   if f then
-    f:write(os.date("%H:%M:%S "), msg, "\n")
+    local line = os.date("%H:%M:%S ") .. msg .. "\n"
+    f:write(line)
     f:close()
+    _dbg_size = _dbg_size + #line
   end
 end
 M.debug_log = debug_log
+
+-- [诊断·TRACE] 逐键 TRACE 开关。默认 false：
+--   menu_processor 的「放行组合键」是**每个 Ctrl/Alt/Win 键都命中**的正常分支，
+--   旧代码无条件写盘 —— 实测占满了整个日志（15701 行里 11654 行是它）。
+--   要排查「某个组合键为什么被放行 / 没被放行」时才把它改成 true。
+M.TRACE_KEYS = false
+
+-- [探针] 逐键延迟诊断：把 os.clock() 写进独立文件，事后用「processor 的 P 行 →
+-- 紧跟的 filter 的 F 行」的差算出「按键进来 → 候选管线重跑完」的耗时。
+-- **默认关**：开着时每按一个键都要写一次盘，正常使用不要打开；
+-- 要复测延迟就把 M.PROBE 改成 true，跑完记得改回 false 并删掉 probe-latency.log。
+M.PROBE = false
+local function probe_log(fmt, ...)
+  if not M.PROBE then return end
+  local f = io.open(user_dir() .. "/probe-latency.log", "a")
+  if f then
+    local ok, s = pcall(string.format, fmt, ...)
+    f:write(("%.3f "):format(os.clock()), ok and s or "FMT-ERR", "\n")
+    f:close()
+  end
+end
+M.probe_log = probe_log
 
 -- ---------------------------------------------------------------------------
 -- 【卡顿修复·设置读盘】vmenu-settings.txt 的 1 秒 TTL 缓存
@@ -130,6 +196,61 @@ end
 M.GRID_COLS = 9
 M.GRID_ROWS = 4
 M.GRID_OPTION = "vmenu_grid"   -- 状态必须放在 context option 里！
+
+-- [vmenu-cfg] 候选方格列数的用户配置（<用户目录>\grid-settings.txt）。
+-- 用户诉求（原话）：「展开栏只显示 6 个，并且在 v1 的控制面板可以设置展开栏的每行数量
+--   和没有展开栏的默认的每行数量」。
+--   cols_collapsed = 收起（没有展开栏）时一行几个，默认 9
+--   cols_expanded  = 按下 ↓ 展开后一行几个，默认 6
+-- ★ **必须与服务端 RimeWithWeasel.cpp 的 _GridCfgCached() 读同一个文件**：
+--   前端画格子用的是服务端下发的 ctx.grid_cols，而这里决定「这一屏放几个候选」——
+--   两边不一致就会出现「一行画 6 格、却只给了 9 个候选」或者「给了 24 个候选、
+--   前端按 9 列排成 3 行」这种错位。
+-- ★ 节流：与 settings_cached 同构，1 秒 TTL（设置面板改完最迟 1 秒生效）。
+--   缺文件 / 缺键 / 值非法一律退回默认，绝不因为设置文件坏了而影响打字。
+M.GRID_CONFIG_FILE = "grid-settings.txt"
+M.GRID_COLS_COLLAPSED_DEFAULT = 9
+M.GRID_COLS_EXPANDED_DEFAULT = 6
+M.GRID_COLS_MIN = 1
+M.GRID_COLS_MAX = 20
+local _grid_cfg, _grid_cfg_at = nil, -1
+
+-- 解析 "键=值"（容忍行内 # 注释与两侧空白）；值必须是 [1,20] 的整数，否则用默认值。
+local function _grid_cfg_read()
+  local cfg = {
+    collapsed = M.GRID_COLS_COLLAPSED_DEFAULT,
+    expanded = M.GRID_COLS_EXPANDED_DEFAULT,
+  }
+  local f = io.open(user_dir() .. "/" .. M.GRID_CONFIG_FILE, "r")
+  if not f then return cfg end
+  for line in f:lines() do
+    line = line:gsub("#.*$", "")            -- 去掉行内/整行注释
+    local k, v = line:match("^%s*([%w_]+)%s*=%s*(-?%d+)%s*$")
+    if k then
+      local n = tonumber(v)
+      if n and n >= M.GRID_COLS_MIN and n <= M.GRID_COLS_MAX then
+        if k == "cols_collapsed" then cfg.collapsed = n end
+        if k == "cols_expanded" then cfg.expanded = n end
+      end
+    end
+  end
+  f:close()
+  return cfg
+end
+
+function M.grid_cfg()
+  local now = os.time()
+  if _grid_cfg ~= nil and now == _grid_cfg_at then return _grid_cfg end
+  _grid_cfg = _grid_cfg_read()
+  _grid_cfg_at = now
+  return _grid_cfg
+end
+
+-- 让设置面板改完能立刻生效（外部进程写文件，Lua 这边靠 TTL；写函数自己可以主动失效）
+function M.grid_cfg_invalidate()
+  _grid_cfg, _grid_cfg_at = nil, -1
+end
+
 -- [v 一行 4 个] v 功能菜单自己的列数 / 展开行数：
 --   用户要求「v 的功能…一行显示 4 个，同时参考正常输入的下键拓展按键进行拓展显示」。
 --   收起 = 一行 4 个，按 ↓ 展开 = 4 行 × 4 列 = 16 个。
@@ -147,6 +268,29 @@ M.V_ROWS = 4
 M.LIST_COLS = 2
 M.LIST_ROWS = 3
 M.LIST_LIMIT = M.LIST_COLS * M.LIST_ROWS   -- 6
+
+-- [符号面板（v 菜单第 5 项，编码 vpick）] 窗口结构：
+--   第 1 行 = 大栏（4 个大栏 + 5 个占位空格 = 9 格，服务端 grid_cols=9）；
+--   第 2-5 行 = 小栏 4 行 × 9 列 = 36 个一屏，+/- 或「最后一行再按 ↓」整屏翻页。
+--   大栏状态放 option：vpick_cat0..3（布尔只能表示 4 个独立开关），
+--   服务端 _PickActivate 写、本模块 pick_cat 读，两边必须一致。
+M.PICK_CODE = "vpick"
+M.PICK_CATS = 4                                  -- 大栏个数（与前端一致）
+M.PICK_PAGE = M.GRID_COLS * M.GRID_ROWS          -- 小栏每页 36 个
+M.PICK_LIMIT = M.GRID_COLS + M.PICK_PAGE         -- 45 = 大栏行 9 + 小栏 36
+
+function M.is_pick_code(code)
+  return type(code) == "string" and code:sub(1, #M.PICK_CODE) == M.PICK_CODE
+end
+
+-- 当前大栏（0..3）。option 全灭（第一次进面板）按 0 —— 与服务端 _PickGetCat 一致。
+function M.pick_cat(ctx)
+  for i = 0, M.PICK_CATS - 1 do
+    local ok, v = pcall(function() return ctx:get_option("vpick_cat" .. i) end)
+    if ok and v then return i end
+  end
+  return 0
+end
 
 -- 输入码是不是 v 功能菜单（v / vclip / vqi / vfav / vset…）
 function M.is_v_code(code)
@@ -183,18 +327,27 @@ end
 -- 第二个参数是「输入码」：给了且是 v 功能菜单时按 4 / 16 算，否则（普通打字）按 9 / 36 算。
 -- 省略第二个参数 = 普通打字的旧行为，老的调用点不受影响。
 function M.grid_limit(ctx, code)
+  -- [符号面板] 一屏永远是 45 个（大栏 9 + 小栏 36），大栏行不是「收起态」。
+  if code ~= nil and M.is_pick_code(code) then
+    return M.PICK_LIMIT
+  end
   -- [一行 2 个] 剪贴板 / 常用语（列表型）：固定 6 个，**不看展开状态** —— 它们永远是展开态。
   if code ~= nil and M.is_list_code(code) then
     return M.LIST_LIMIT
   end
   local ok, open = pcall(function() return ctx:get_option(M.GRID_OPTION) end)
   local opened = (ok and open) and true or false
+  -- [vmenu-cfg] 普通打字 / v 静态菜单的列数：收起与展开各一个可配置值。
+  --   ★ 与前端一致：服务端 _VMenuCols 也是「展开读 expanded、收起读 collapsed」。
+  local cfg = M.grid_cfg()
   if code ~= nil and M.is_v_code(code) then
+    -- v 功能菜单自己的列数固定 4（不用用户值）：这是 v 菜单的专用排版。
+    -- vpick / 列表型在上面已经各自提前 return，走到这里的只有 v / vqi / vset* 静态菜单。
     if opened then return M.V_COLS * M.V_ROWS end
     return M.V_COLS
   end
-  if opened then return M.GRID_COLS * M.GRID_ROWS end
-  return M.GRID_COLS
+  if opened then return cfg.expanded * M.GRID_ROWS end
+  return cfg.collapsed
 end
 
 local function grid_open(ctx)
@@ -234,33 +387,75 @@ end
 M.PAGE_OPTION = "vmenu_page"
 M.GRID_PAGES = 16  -- [按行滚动] 4=整页翻(36)，16=按行翻(9)：最多 144 个候选 / 9 = 16 屏
 
+-- page_get 的「上一次确认过的页码」缓存，page_set / page_reset 同步维护。
+-- 提前声明在 page_set 之前，否则 page_set 里引用到的是 nil 全局（静默失效）。
+local _page_cache = nil
+
+-- ★★ [翻页卡顿修复] 单次写入实现 —— 这是本次修复的核心。
+-- 用户报障：「翻页的时候会有卡顿」。实测（tools\measure-page-latency.ps1）：
+--     普通打字 47~70ms / 键，翻页那一键 83ms，明显掉帧。
+-- 根因（用 os.clock 探针量出来的，不是猜的）：
+--     ① ctx:set_option() 是**昂贵的**操作 —— 它通知引擎重跑整条候选管线
+--        （翻译 + 全部 filter），实测**单次 8~13ms**；
+--     ② 旧 page_set 是「写 n=true，再逐个 get+set 清掉其余 15 个」，
+--        最坏情况 16 次 get_option + 16 次 set_option ≈ 200ms 的重复重翻译；
+--     ③ 更糟的是 page_get() 自己也要 get_option 16 次，且**读到的是上一轮的残留**
+--        （set_option 在当前 filter pass 之后才生效），所以守卫会误判、重复写。
+-- 修法：页码改成**单向编码** —— 同一时刻最多只有一个 vmenu_page_* 为 true。
+--     翻页 = 「先把目标页置 true，再把**已知的旧页**置 false」，共 2 次 set_option
+--     （旧实现最坏 16 次）。旧页直接取 page_get 的结果，不再扫 16 个 get_option 去
+--     「找」还有谁是开着的：正常路径下只有旧页开着，那次全量扫描纯属浪费。
+--     清零仍必须做：两个开关同时为 true 时 page_get 的语义就不确定了。
+--     顺序不能反（先清后置）：那样中间帧 filter 读到页码 0，画面会先跳回第 1 页再跳到
+--     目标页，就是「翻页时闪一下」。
 local function page_set(ctx, n)
-  -- ⚠️ 关键性能点：只在**真的换页**时写 option。旧写法无条件写 4 个开关，
-  --    而 page_reset 在每个按键上都会被调用 → 每个键都让 rime 重翻译一整份候选，
-  --    表现就是「打字卡顿」（实测：按键时日志里成片刷 updated option: vmenu_page_*）。
-  if M.page_get(ctx) == n then return end
-  -- ★ 写入顺序也关键：**先把目标页置 true，再清掉其余页**。
-  --   反过来（i 从 0 顺着写）会出现「page_0 已清、page_n 还没置」的瞬间，
-  --   这一瞬间 rime 就会重翻译一次，filter 读到的页码是 0 →
-  --   画面先回到第 1 页再跳到目标页，用户看到的就是**翻页时闪一下/卡一下**。
-  --   实测日志：同一次按 = 出现「本页 page=0」紧跟「本页 page=2」两条。
+  if n < 0 then n = 0 end
+  if n >= M.GRID_PAGES then n = M.GRID_PAGES - 1 end
+  local cur = M.page_get(ctx)
+  if cur == n then return end
+  local _pt0 = os.clock()
+  -- ★ 写入顺序关键：**先把目标页置 true，再清掉旧页**。
+  --   反过来（先清后置）会出现「旧页已清、新页还没置」的瞬间，这一瞬间 filter 读到的
+  --   页码是 0 → 画面先回到第 1 页再跳到目标页，就是「翻页时闪一下」。
   pcall(function() ctx:set_option(M.PAGE_OPTION .. "_" .. n, true) end)
-  for i = 0, M.GRID_PAGES - 1 do
-    if i ~= n then
-      local ok, cur = pcall(function() return ctx:get_option(M.PAGE_OPTION .. "_" .. i) end)
-      if ok and cur then
-        pcall(function() ctx:set_option(M.PAGE_OPTION .. "_" .. i, false) end)
-      end
-    end
+  -- 只清「刚刚还在的那一页」。cur 是 page_get 得到的真实旧页码，必然 ≠ n。
+  -- 旧实现是扫 16 个 get_option「找」还有谁开着再逐个清 —— 正常路径下只有旧页开着，
+  -- 那次全量扫描纯属浪费，而且扫描期间的 set_option 会各自触发一次整份重翻译。
+  pcall(function() ctx:set_option(M.PAGE_OPTION .. "_" .. cur, false) end)
+  local dt = (os.clock() - _pt0) * 1000
+  _page_cache = n     -- 与 ctx 选项同步维护，page_get 才能走「1 次校验」的快路径
+  -- 只在「真的慢」时记一条（避免诊断日志本身成为热路径开销）
+  if dt > 4 then
+    debug_log(("[vmenu] PAGE_SET %d->%d %.2fms"):format(cur, n, dt))
   end
 end
 
-function M.page_get(ctx)
+-- ★ [翻页卡顿修复·第二部分] page_get 的「记忆 + 定向校验」。
+-- 旧实现无条件 get_option 16 次，而 get_option 也不是免费的（每次都要查 option map、
+-- 跨 Lua/C++ 边界）。每屏排版（menu_filter.window_of）都要问一次页码，翻页时
+-- 一次按键会问 3~4 次 → 白白几十次调用。
+-- 做法：记住**上一次我们确认过的页码**（模块级缓存；lua_processor 与 lua_filter
+--   各自 require 一份模块，所以缓存不跨组件共享 —— 这一点不影响正确性，见下），
+--   下次先验这个候选值，命中就直接返回（1 次 get_option）；
+--   未命中才退回全量扫描。服务端改页码只可能通过 page_set / 会话重置，
+--   两条路径都会同步刷新这个缓存，因此校验是为了兜住「模块重载 / 会话切换」。
+local function page_scan(ctx)
   for i = 0, M.GRID_PAGES - 1 do
     local ok, v = pcall(function() return ctx:get_option(M.PAGE_OPTION .. "_" .. i) end)
     if ok and v then return i end
   end
   return 0
+end
+
+function M.page_get(ctx)
+  local c = _page_cache
+  if c ~= nil and c >= 0 and c < M.GRID_PAGES then
+    local ok, v = pcall(function() return ctx:get_option(M.PAGE_OPTION .. "_" .. c) end)
+    if ok and v then return c end
+  end
+  local n = page_scan(ctx)
+  _page_cache = n
+  return n
 end
 
 function M.page_set(ctx, n) page_set(ctx, n) end
@@ -304,9 +499,7 @@ end
 function M.grid_key(ctx, repr)
   local is_arrow = (repr == "Down" or repr == "Up" or repr == "Left" or repr == "Right")
   if not is_arrow then
-    -- 非方向键改变输入或提交状态；页码必须和后续候选列表同步归零。
-    pcall(M.page_reset, ctx)
-    -- 继续打字、上屏、选词都收回成单行
+    -- 任何其它键（继续打字、上屏、选词）都收回成单行
     grid_set(ctx, false)
     return false
   end
@@ -336,6 +529,24 @@ function M.grid_key(ctx, repr)
   end
   if repr == "Up" then
     if grid_open(ctx) then
+      -- ★ [翻页回上页] 服务端补丁在「已翻页 + 高亮在第 1 行」时按 ↑，会把
+      --   vmenu_uppage 这个一次性开关先置 true 再 process_key 进来。
+      --   那种情况**不是**收起，而是「翻回上一页、保持展开、光标落在上一页最后一行」。
+      --   这里只负责把页码退回上一页并把开关清掉；高亮的落点由服务端补丁算
+      --   （它知道 行数×列数，lua 侧拿不到这个几何信息）。
+      --   开关一定要在这里清掉：它是会话级 option，留着会让下一次 ↑ 也走这条路。
+      local want_uppage = false
+      pcall(function() want_uppage = ctx:get_option("vmenu_uppage") end)
+      if want_uppage then
+        pcall(function() ctx:set_option("vmenu_uppage", false) end)
+        local page = M.page_get(ctx)
+        if page > 0 then
+          pcall(M.page_prev, ctx)
+          debug_log(("[vmenu] 翻页回上页：page %d -> %d"):format(page, page - 1))
+          return true           -- 保持展开态，不收起
+        end
+        -- page == 0 却带着开关进来：异常情况，安全起见照常收起
+      end
       -- ↑ 只在「选中项位于第一行」时折叠：Weasel 侧补丁发现 -9 越界才会把按键放行到这里，
       -- 越界正说明当前在第一行，所以这里折叠是正确的；在下面几行时补丁会先处理掉按键。
       -- 【第二十七轮】收起时把页码一并拉回第 1 页：否则残留 page=1 时，收起后的单行
@@ -354,6 +565,7 @@ end
 function M.mode_of(code)
   if type(code) ~= "string" or code == "" then return nil end
   if code == "v" then return "menu" end
+  if code:sub(1, 5) == "vpick" then return "pick" end
   if code:sub(1, 5) == "vclip" then return "clip" end
   if code:sub(1, 4) == "vfav" then return "fav" end
   if code:sub(1, 3) == "vqi" then return "quick" end
@@ -373,6 +585,7 @@ end
 function M.want_type(code)
   local m = M.mode_of(code)
   if m == "menu" then return "vmenu" end
+  if m == "pick" then return "vsym" end
   if m == "clip" then return "vclip" end
   if m == "fav" then return "vfav" end
   if m == "quick" then return "vqi" end
@@ -597,16 +810,36 @@ function M.fav_reads() return _fav_reads end
 
 -- 正常打字时的收藏命中：输入满 3 个字符后，只要输入的 3 个字符是某条收藏
 -- 编码的开头（编码本身不足 3 位的不用这种方式，靠 v 菜单取用），就命中它。
--- 只在输入 >= 3 个字符时查找，2 个字符以内不读文件，保证打字速度。
+-- 字母编码：仍要满 3 个字符才查找（2 个字符以内不读文件，保证打字速度）。
+-- [第二十六轮] 纯数字编码**必须打满 3 位**才命中（回到和字母编码同一条门槛）。
+--   用户诉求（原话）：「给数字的常用词只有在完全输入 3 位之后才显示常用词否则不显示」。
+--   第二十五轮曾经让数字编码「从第 1 位就命中」，那是把「打满 3 位才显示」错读成了
+--   「第 1 位就预览」：结果每敲一个数字键，候选栏里都先蹦出一条「常用语」预览，
+--   1 位、2 位时就显示，用户看到的正是「没输入满显示」。
+--   现在 1 位 / 2 位一律不命中（短路必须在读缓存**之前**，
+--   这样纯数字前缀连收藏文件都不用碰，逐键零读盘）。
+--
+-- ★ 这个 3 就是「编码最少几位才算数」的唯一出处：`fav_hit`（预览）、
+--   `digit_prefix`（数字要不要并进输入框）都用它，两处**必须同口径** ——
+--   只改一边会出现「不预览但被抢进输入框」这种半吊子状态（回车换行就是被它搞坏的，
+--   见 digit_prefix 的注释）。
+M.FAV_MIN_KEY = 3
+
 function M.fav_hit(code)
-  if type(code) ~= "string" or #code < 3 then return nil end
+  if type(code) ~= "string" or code == "" then return nil end
   local key = code:lower()
+  local is_digit = key:match("^%d+$") ~= nil
+  if #key < M.FAV_MIN_KEY then return nil end
   local list = fav_cached()   -- 【卡顿修复】热路径走缓存，不再每个键读盘
   for i = 1, #list do
     local k = (list[i].key or ""):lower()
     local w = list[i].word or ""
     if w ~= "" and (k == key or k:sub(1, #key) == key) then
-      return { word = w, key = list[i].key }
+      -- 纯数字输入只认纯数字编码（`1` 预览 `131` 这类，不去蹭 wsl123 那种
+      -- 「字母+数字」编码）；字母编码照旧前缀命中，规则不变。
+      if not is_digit or k:match("^%d+$") then
+        return { word = w, key = list[i].key }
+      end
     end
   end
   return nil
@@ -616,6 +849,13 @@ end
 -- 中文模式下数字是「选字键」，根本进不了编码。所以由 menu_processor 在
 -- 输入为空 / 全是数字时接管：只要「已输入的数字 + 刚按的数字」还是某条
 -- 数字编码的开头，就把这个数字并进编码，而不是交给选字逻辑。
+--
+-- ★ 门槛**必须留 1 位**（不能像 fav_hit 那样要求打满 3 位）：
+--   否则第 1 个 `1` 会走原生直接上屏成字面字符，后面就再也没有 composition
+--   可以续接，编码 `131` 永远打不出来（实测：`digit_prefix("1")` 为假 →
+--   menu_processor 走 `cur == ""` 的 `return 2` → `1` 进文档 → 输入框清空）。
+--   所以「1、13 这种短数字要能当普通字符用」这件事**不能靠这里拦**，
+--   得靠下面「回车」那条修（见 menu_processor 的 Return 分支）。
 function M.digit_prefix(s)
   if type(s) ~= "string" or s == "" then return false end
   if not s:match("^%d+$") then return false end

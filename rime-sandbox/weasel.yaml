@@ -97,16 +97,16 @@ style:
     margin_x: 8                            # 主体元素和候选框的左右边距；为负值时，不显示候选框
     margin_y: 8                            # 主体元素的上下边距；为负值时，不显示候选框
     spacing: 13                            # inline_preedit 为否时，编码区域和候选区域的间距
-    candidate_spacing: 8                    # 紧凑候选间距，避免展开栏提前换行
-    hilite_spacing: 4                       # 候选项和相应标签的间距
-    hilite_padding: 6                       # 高亮区域和内部文字的间距，影响高亮区域大小
+    candidate_spacing: 22                  # 候选项之间的间距
+    hilite_spacing: 6                      # 候选项和相应标签的间距
+    hilite_padding: 8                      # 高亮区域和内部文字的间距，影响高亮区域大小
     # hilite_padding_x: 8                  # 高亮区域和内部文字的左右间距，如无特殊指定则依 hilite_padding 设置
     # hilite_padding_y: 8                  # 高亮区域和内部文字的上下间距，如无特殊指定则依 hilite_padding 设置
     shadow_radius: 0                       # 阴影区域半径，为 0 不显示阴影；需要同时在配色方案中指定非透明的阴影颜色
     shadow_offset_x: 4                     # 阴影左右偏移距离
     shadow_offset_y: 4                     # 阴影上下偏移距离
-    corner_radius: 12                       # 候选窗口圆角半径
-    round_corner: 10                        # 候选背景色块圆角半径，又名 hilited_corner_radius
+    corner_radius: 8                       # 候选窗口圆角半径
+    round_corner: 8                        # 候选背景色块圆角半径，又名 hilited_corner_radius
     # type: vertical                       # 布局设置，效果和 style 下的设置相同：
                                            # horizontal（横向）；vertical（竖向） ; vertical_text（竖排文本） ; vertical+fullscreen（全屏） ; horizontal+fullscreen（横向全屏）
 # [End of <style>]
@@ -636,27 +636,6 @@ preset_color_schemes:
     hilited_candidate_text_color: 0xffffff
     hilited_comment_text_color: 0xa7a7a9
     hilited_candidate_back_color: 0x594231
-
-  clean_blue_bar:
-    name: "清爽白底／蓝线"
-    author: "Local"
-    color_format: rgba
-    text_color: 0x202124ff
-    back_color: 0xffffffff
-    border_color: 0xdde3eaff
-    shadow_color: 0x00000000
-    label_color: 0x667085ff
-    comment_text_color: 0x667085ff
-    candidate_back_color: 0xffffffff
-    candidate_text_color: 0x202124ff
-    hilited_text_color: 0x202124ff
-    hilited_back_color: 0xffffffff
-    hilited_mark_color: 0x2563ebff
-    hilited_label_color: 0x2563ebff
-    hilited_comment_text_color: 0x475467ff
-    hilited_candidate_text_color: 0x1d4ed8ff
-    hilited_candidate_border_color: 0xeff6ffff
-    hilited_candidate_back_color: 0xeff6ffff
 
   flypy:
     # description: |

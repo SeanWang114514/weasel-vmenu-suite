@@ -109,10 +109,20 @@ end
 --   menu_processor.lua 那边的「数字分支」已经足够：
 --   数字能延伸编码 → 并进；延伸不了 → 直接上屏；- / = / + → 上屏数字再插符号。
 --   数字作为候选对齐方格已经没必要了，去掉反而干净。
+-- [第二十五轮] 又补了两块（问题3「131 没完成」、问题5「13 进了不显示候选的候选态」）：
+--   ① vmenu_core.fav_hit 放开纯数字编码：从第 1 位（只打了 `1`）就开始预览
+--      （使用说明 376 行），字母编码仍要满 3 位；
+--   ② 纯数字编码时这里直接只 yield 那一条预览（见文件末尾的短路分支），
+--      保证「只有一条、没有序号」（使用说明 378 行）。
 
 local function filter(input, env)
   local ctx = env.engine.context
   local code = ctx.input
+
+  -- [探针·临时] F 行：候选管线跑到本滤镜的时刻（与 processor 的 P 行配对算耗时）
+  if core.PROBE then
+    core.probe_log("F |%s| caret=%s", tostring(code), tostring(ctx.caret_pos))
+  end
 
   local want = nil
   local fav = nil
@@ -175,12 +185,16 @@ local function filter(input, env)
   --     交给 Weasel 按 4 列自动换行（不会把第 5 项「原符号」藏起来）。
   local is_v = (want ~= nil)
   local is_list = is_v and core.is_list_code(code or "")
+  -- [符号面板] vpick：大栏行 9 + 小栏 36 = 一屏 45 个。生成器（lua_menu.yield_pick）
+  --   已经按页码切好片，这里只负责「全量放行 + 空页自愈」，不再套 list 的窗口逻辑。
+  local is_pick = is_v and core.is_pick_code(code or "")
 
   local buf = {}
   local n = 0
   local lim = core.grid_limit(ctx)
   if is_v then
     lim = is_list and core.grid_limit(ctx, code) or 36
+    if is_pick then lim = core.PICK_LIMIT end
   end
   local start = 0
   if is_list then
@@ -219,6 +233,12 @@ local function filter(input, env)
       if core.page_get(ctx) > 0 then pcall(core.page_reset, ctx) end
       start = 0
     end
+    -- [符号面板] 同样的自愈：某页只收回大栏行（n ≤ 9，一个符号都没有）说明页码
+    -- 超出了当前大栏的长度（换栏 / 翻页残留）→ 回第 1 页重来。
+    if is_pick and n <= core.GRID_COLS and core.page_get(ctx) > 0 then
+      pcall(core.page_reset, ctx)
+      start = 0
+    end
     -- 同样受当前窗口限制：普通打字收起 9 / 展开 36；v 列表固定 6 个。
     for i = start + 1, math.min(n, start + lim) do
       -- v 菜单的序号同样交给 Weasel 的标签槽（v 菜单一行 4 个，按高亮行给 1-4；
@@ -247,6 +267,15 @@ local function filter(input, env)
   -- 收藏固定占第 2 位（数字编码输入时这就是唯一的候选：常用语预览）
   local c = Candidate("vfav", 0, #code, fav.word, "常用语")
   c.quality = 500000
+  -- [第二十五轮·问题3/5] 纯数字编码：候选栏**只**放这一条「常用语预览」。
+  -- 使用说明 378 行：「全数字输入时候选栏只有一条『常用语预览』，没有序号」——
+  -- 只有恰好 1 条候选、编码又全是数字时，服务端 _VMenuSeqMode 才返回 2（不画序号）。
+  -- 所以这里不把 librime 的候选掺进来（纯数字编码下它们通常一条都没有；
+  -- 就算有也一律不放：多一条既破坏「只有一条」的承诺，标点提交时还会选错候选）。
+  if code:match("^%d+$") then
+    yield(c)
+    return
+  end
   local out = place(buf, 2, c)
   for i = 1, #out do
     if i > lim then break end

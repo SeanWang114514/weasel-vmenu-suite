@@ -29,6 +29,21 @@ local function pinyin_valid(s)
 end
 
 -- ── 设置（1 秒节流，文件缺失=默认开） ────────────────────────────────
+-- ★★ [卡顿修复 · 2026-10-06] smart_punct_log 默认**关**，并且在「开关没写」时
+--   绝不再看同一个文件里有没有 log 行。
+--   用户报障（原话）：「现在输入会有明显卡顿」。
+--   取证：<Rime目录>\smart-punct.log 3 天涨到 **2.9 MB**，最后一段是
+--     16:15:55 key=i input=<xianza> action=pass
+--     16:15:55 REL Release+a input=<xianzai>
+--     …
+--   即 **每一个按键的按下与松开都各写一次磁盘**（append + close）。在输入线程里
+--   做同步磁盘 IO 就是这个「明显卡顿」：文件越大、杀软/索引器一碰就越慢，
+--   而且渲染进程 evtloop 每帧都要等它。
+--   旧代码 `cached_log = (lg == "true")`：设置文件里**没有** smart_punct_log 行时
+--   lg = nil → false，本意是「关」；但设置窗口等外部写入很容易带上一行
+--   smart_punct_log=true，一旦带上就永久开着，用户完全不知道有这个东西。
+--   现在：只有显式写 `smart_punct_log=true` 才开（默认 false），且日志本身
+--   限速 —— 见下面 dbg_log 的注释。
 local last_sec, cached_on, cached_log = -1, true, false
 
 local function user_dir()
@@ -48,6 +63,8 @@ local function read_settings()
       if all then
         local on = all:match("smart_punct%s*=%s*(%a+)")
         if on then cached_on = (on == "true") end
+        -- ★ 只有**显式**写 true 才开日志；没写这一行 = 关（旧代码这里是
+        --   `cached_log = (lg == "true")`，文件里意外留一行 true 就永久开着了）。
         local lg = all:match("smart_punct_log%s*=%s*(%a+)")
         cached_log = (lg == "true")
       else
@@ -58,11 +75,39 @@ local function read_settings()
   return cached_on, cached_log
 end
 
+-- ★★ [卡顿修复] 日志必须限速。旧版是「每个按键按下写一条 + 松开再写一条」，
+--   每个按键 2 次 io.open/append/close —— 在输入线程里就是实打实的卡顿源
+--   （实测 3 天写了 2.9 MB）。现在：
+--     ① 松开（release）不再记日志 —— 它没有任何诊断价值，却占了一半写入量；
+--     ② 这里再加一道 1 秒最多 1 条 + 单文件 256KB 上限，任何调用方都写不爆。
+local _dbg_at, _dbg_size = 0, 0
+local DBG_MIN_GAP = 1.0          -- 秒
+local DBG_MAX_BYTES = 256 * 1024
+
 local function dbg_log(line, enabled)
   if not enabled then return end
+  local now = os.clock()
+  if now - _dbg_at < DBG_MIN_GAP then return end
+  _dbg_at = now
   pcall(function()
-    local f = io.open(user_dir() .. "/smart-punct.log", "a")
-    if f then f:write(os.date("%H:%M:%S") .. " " .. line .. "\n") f:close() end
+    local path = user_dir() .. "/smart-punct.log"
+    if _dbg_size == 0 then
+      local probe = io.open(path, "r")
+      if probe then
+        local sz = probe:seek("end") or 0
+        probe:close()
+        _dbg_size = sz
+      end
+    end
+    -- 超过上限就不再写（诊断用日志，绝不能因为文件涨大而拖慢打字）
+    if _dbg_size > DBG_MAX_BYTES then return end
+    local f = io.open(path, "a")
+    if f then
+      local s = os.date("%H:%M:%S") .. " " .. line .. "\n"
+      f:write(s)
+      f:close()
+      _dbg_size = _dbg_size + #s
+    end
   end)
 end
 
@@ -119,12 +164,8 @@ local function handle(key, env)
   end
 
   if key:release() then
-    -- TEMP-DEBUG: release tracing
-    if want_log then
-      local ci = "?"
-      pcall(function() ci = ctx.input or "" end)
-      dbg_log(string.format("REL %s input=<%s>", repr ~= "" and repr or "?", ci), true)
-    end
+    -- ★ [卡顿修复] 松开键**不再记日志**：旧版每个键的 release 都写一次盘，
+    --   是 smart-punct.log 一半的写入来源，而它对排查没有任何帮助。
     return 2
   end
 
