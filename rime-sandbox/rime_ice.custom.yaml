@@ -51,9 +51,16 @@ patch:
 
   # 4) 候选框：一页显示更多候选（配合 weasel 的 max_width 换行，形成多行候选框）
   menu/page_size: 36 #9 列 × 4 行（配合 weasel 的 max_width）
+  phrase_first/limit: 96
+  # 英文副翻译器只匹配完整拼写，避免 zai 被扩展为 Zaire 等前缀词。
+  melt_eng/enable_completion: false
 
   # 部件拆字：uU 前缀改成单个 u（按 u 后直接输入部首拼音名，unvzi → 好）
   radical_lookup/prefix: u
   "recognizer/patterns/radical_lookup": "^u[a-z]+$"
   # 智能标点配套：裸域名增强识别（google.com / 192.168.1.1 / a.b.c 原文上屏）
   "recognizer/patterns/url": "^(www[.]|https?:|ftp[.:]|mailto:|file:).*$|^[a-z0-9]+([.][a-z0-9-]+)+.*$"
+
+  # 常用英文全码只置顶精确匹配项，不改变其他英文词的权重。
+  pin_cand_filter/+:
+    - "github\tGitHub"

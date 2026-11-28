@@ -1,0 +1,111 @@
+import ctypes
+import shutil
+import tempfile
+from pathlib import Path
+
+
+DLL = Path(r"C:\Program Files\Rime\weasel-0.17.4\rime.dll")
+LUA = Path(__file__).resolve().parents[1] / "rime-sandbox" / "lua" / "phrase_first.lua"
+
+
+def main():
+    lib = ctypes.CDLL(str(DLL))
+    lib.luaL_newstate.restype = ctypes.c_void_p
+    lib.luaL_openlibs.argtypes = [ctypes.c_void_p]
+    lib.luaL_loadstring.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    lib.lua_pcallk.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                               ctypes.c_int, ctypes.c_ssize_t, ctypes.c_void_p]
+    lib.lua_tolstring.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+    lib.lua_tolstring.restype = ctypes.c_char_p
+    lib.lua_close.argtypes = [ctypes.c_void_p]
+
+    state = lib.luaL_newstate()
+    lib.luaL_openlibs(state)
+    temp_lua = Path(tempfile.gettempdir()) / "phrase_first_repo_test.lua"
+    shutil.copyfile(LUA, temp_lua)
+    source = r'''
+package.preload.vmenu_core = function()
+  return {
+    mode_of = function(raw) if raw == "vpick" then return "pick" end end,
+    debug_log = function() end,
+  }
+end
+local m = dofile("LUA_PATH")
+local function c(text, preedit, cand_type, start, en)
+  return {text=text, preedit=preedit, type=cand_type, start=start or 0, _end=en}
+end
+local function run(raw, candidates)
+  local env = {name_space="phrase_first", engine={
+    context={input=raw}, schema={config={get_int=function() return 96 end}}
+  }}
+  m.init(env)
+  local i, iterator_calls = 0, 0
+  local input = {iter=function()
+    iterator_calls = iterator_calls + 1
+    assert(iterator_calls == 1, "filter acquired the candidate iterator twice")
+    return function()
+      i = i + 1
+      return candidates[i]
+    end
+  end}
+  local out = {}
+  yield = function(cand) out[#out + 1] = cand.text end
+  m.func(input, env)
+  return out
+end
+
+local out = run("zai", {
+  c("Zaire", "zai", "completion", 0, 3),
+  c("在", "zai", "sentence", 0, 3),
+  c("再", "zai", "sentence", 0, 3),
+})
+assert(table.concat(out, ",") == "在,再", "prefix English completion leaked into pinyin")
+
+out = run("rang", {
+  c("Range", "rang", "table", 0, 4),
+  c("让", "rang", "sentence", 0, 4),
+  c("让步", "rang bu", "sentence", 0, 7),
+})
+assert(out[1] == "让", "full-syllable Chinese single character was hidden by exact English")
+assert(table.concat(out, ",") == "让,让步,Range", "exact English candidate was lost when Chinese candidate existed")
+
+out = run("github", {
+  c("GitHub", "github", "table", 0, 6),
+  c("给∫太湖边", "gei tai hu bian", "sentence", 0, 6),
+  c("GitHub Copilot", "github", "completion", 0, 6),
+})
+assert(table.concat(out, ",") == "GitHub", "English exact match mixed unrelated candidate types")
+
+out = run("ji", {
+  c("∫", "ji fen", "sentence", 0, 2),
+  c("极", "ji", "sentence", 0, 2),
+})
+assert(table.concat(out, ",") == "极", "integral symbol leaked into ordinary pinyin candidates")
+
+out = run("ceshi", {
+  c("测", "ce", "sentence", 0, 2),
+  c("测试", "ce shi", "sentence", 0, 5),
+  c("册", "ce", "sentence", 0, 2),
+})
+assert(table.concat(out, ",") == "测试,测,册", "single CJK characters were not demoted stably")
+
+out = run("jian", {
+  c("键", "jian", "sentence", 0, 4),
+  c("积案", "ji an", "sentence", 0, 4),
+})
+assert(out[1] == "键", "complete single-syllable reading was split by phrase reordering")
+'''.replace("LUA_PATH", str(temp_lua).replace("\\", "/"))
+    try:
+        code = source.encode("utf-8")
+        result = lib.luaL_loadstring(state, code)
+        if result == 0:
+            result = lib.lua_pcallk(state, 0, 0, 0, 0, None)
+        assert result == 0, lib.lua_tolstring(state, -1, None).decode("utf-8", "replace")
+    finally:
+        lib.lua_close(state)
+        temp_lua.unlink(missing_ok=True)
+    print("PASS phrase_first: English completion suppression, exact-English isolation, stable single-char demotion, full-syllable protection")
+
+
+if __name__ == "__main__":
+    main()

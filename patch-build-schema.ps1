@@ -42,6 +42,19 @@ foreach ($p in @($build, $custom, $symbols)) {
   if (-not (Test-Path $p)) { throw "missing required file: $p" }
 }
 
+# Weasel can skip merging an edited *.custom.yaml into an existing compiled
+# schema. Keep the two scalar settings used by the candidate filters in sync
+# explicitly during deployment.
+$customText = Get-Content $custom -Raw -Encoding UTF8
+$phraseLimit = $null
+$meltCompletion = $null
+if ($customText -match '(?m)^\s*phrase_first/limit:\s*(\d+)\s*$') {
+  $phraseLimit = [int]$Matches[1]
+}
+if ($customText -match '(?m)^\s*melt_eng/enable_completion:\s*(true|false)\s*$') {
+  $meltCompletion = $Matches[1].ToLowerInvariant()
+}
+
 Copy-Item $build "$build.prebuild-bak" -Force
 $raw = Get-Content $build -Raw -Encoding UTF8
 $crlf = $raw.Contains("`r`n")
@@ -137,6 +150,27 @@ foreach ($l in $lines) {
   if ($l -match '^(\s+)v3: \[\]\s*$') { $out.Add("$($Matches[1])v3: $v3"); $changes.Add('restored punctuator/symbols/v3'); continue }
   if ($l -match '^(\s+)rime_ice\.custom:\s*\d+\s*$') { $out.Add("$($Matches[1])rime_ice.custom: $epoch"); $changes.Add("rime_ice.custom -> $epoch"); continue }
   $out.Add($l)
+}
+
+# Repair scalar settings in the compiled schema after the structural pass.
+# The existing schema normally contains both sections; keeping this pass
+# line-based avoids changing unrelated generated YAML.
+$section = ''
+for ($i = 0; $i -lt $out.Count; $i++) {
+  $line = $out[$i]
+  if ($line -match '^melt_eng:\s*$') { $section = 'melt'; continue }
+  if ($line -match '^phrase_first:\s*$') { $section = 'phrase'; continue }
+  if ($line -match '^\S') { $section = '' }
+  if ($section -eq 'melt' -and $null -ne $meltCompletion -and
+      $line -match '^\s+enable_completion:\s*') {
+    $out[$i] = "  enable_completion: $meltCompletion"
+    $changes.Add("melt_eng.enable_completion -> $meltCompletion")
+  }
+  if ($section -eq 'phrase' -and $null -ne $phraseLimit -and
+      $line -match '^\s+limit:\s*') {
+    $out[$i] = "  limit: $phraseLimit"
+    $changes.Add("phrase_first.limit -> $phraseLimit")
+  }
 }
 
 $text = ($out -join $nl) + $nl

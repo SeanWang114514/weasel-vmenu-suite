@@ -304,7 +304,9 @@ end
 function M.grid_key(ctx, repr)
   local is_arrow = (repr == "Down" or repr == "Up" or repr == "Left" or repr == "Right")
   if not is_arrow then
-    -- 任何其它键（继续打字、上屏、选词）都收回成单行
+    -- 非方向键改变输入或提交状态；页码必须和后续候选列表同步归零。
+    pcall(M.page_reset, ctx)
+    -- 继续打字、上屏、选词都收回成单行
     grid_set(ctx, false)
     return false
   end
