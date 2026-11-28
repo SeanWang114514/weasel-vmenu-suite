@@ -44,6 +44,7 @@ import ctypes.wintypes as wt
 import io
 import json
 import os
+import platform
 import queue
 import re
 import subprocess
@@ -52,6 +53,11 @@ import threading
 import time
 import unicodedata
 import wave
+
+# Python 3.12+ 的 platform 查询会先访问 WMI；服务异常时导入 sounddevice
+# 就会一直卡住。仅在本进程禁用这条可选路径，让标准库使用 Win32 回退。
+if sys.platform == "win32" and hasattr(platform, "_wmi"):
+    platform._wmi = None
 
 import numpy as np
 import sounddevice as sd
@@ -614,6 +620,58 @@ def asr_input_device():
     return resolve_input_device(_voice_setting("asr_input_device"))
 
 
+# ---- 云端 ASR 配置（OpenAI 兼容协议；契约见 _asr-cloud-contract.md 第 1/3 节）----
+# 这 5 个键全部可选，缺省 = 旧行为（本地 llama-server），老配置升级后行为不变。
+# 写入方只有 C# 设置窗口（它整文件重写 voice-settings.txt），Python 这边**只读**。
+ASR_BACKEND_DEFAULT = "local"
+ASR_BASE_URL_DEFAULT = "https://api.xiaomimimo.com/v1"
+ASR_LANGUAGE_DEFAULT = "zh"
+
+
+def asr_backend():
+    """读 asr_backend=：local（本地 llama-server）/ cloud（云端 OpenAI 协议）。
+
+    拼错、少字段、文件读不到一律按 local —— 宁可走离线本地，也不能因为一个
+    错字就把用户说的话发到网上去。
+    """
+    val = (_voice_setting("asr_backend") or "").strip().lower()
+    return "cloud" if val == "cloud" else ASR_BACKEND_DEFAULT
+
+
+def asr_base_url():
+    """读 asr_base_url=（云端基址）；缺省小米 MiMo，结尾的 / 去掉再拼端点。"""
+    val = (_voice_setting("asr_base_url") or "").strip()
+    return val.rstrip("/") if val else ASR_BASE_URL_DEFAULT
+
+
+def asr_api_key():
+    """读 asr_api_key=（明文存在 voice-settings.txt 里）；没有就是空串。
+
+    ★ 这个值只往 Authorization 头里放，**绝不进日志**：日志是用户求助时会
+      整段贴出来的东西，把 key 写进去等于公开泄露。
+    """
+    return (_voice_setting("asr_api_key") or "").strip()
+
+
+def asr_model():
+    """读 asr_model=（云端模型名）；空 = 没配，云端识别会直接失败并打日志。"""
+    return (_voice_setting("asr_model") or "").strip()
+
+
+def asr_language():
+    """读 asr_language=（云端 language 字段）；缺省 zh。"""
+    return (_voice_setting("asr_language") or "").strip() or ASR_LANGUAGE_DEFAULT
+
+
+def log_asr_backend():
+    """启动时打一行「当前用哪个 ASR 后端」，以后排查不用猜。key 永远不进日志。"""
+    if asr_backend() == "cloud":
+        out("asr backend=cloud url=%s model=%s"
+            % (asr_base_url(), asr_model() or "(empty)"))
+    else:
+        out("asr backend=local")
+
+
 # 设备清单落盘，给 C# 设置窗口读。
 # 为什么不直接在设置窗口里枚举：设置窗口是纯 .NET，拿不到 sounddevice 的设备表；
 # 而有 sounddevice 的只有悬浮球这个 Python 进程。悬浮球本来就在跑，让它把清单
@@ -695,6 +753,9 @@ ASR_MMPROJ = _find_file("mmproj-Qwen3-ASR-0.6B-Q8_0.gguf",   # 音频编码器
                         [os.environ.get("RIME_VOICE_DIR"), APP_DIR, r"D:\VibeCoding\输入法"])
 ASR_TIMEOUT = 90                         # 单次转写 HTTP 超时（60s 音频也够）
 ASR_BOOT_TIMEOUT = 90                    # 等 server 就绪上限（含模型加载）
+# 云端 ASR 的超时**独立**，不复用上面那个：本地慢在模型加载（首轮要等 90s），
+# 云端慢在网络，两边共用一个值必然有一头不合适（云端用户白等 90 秒）。
+ASR_CLOUD_TIMEOUT = 60
 
 TRANS = "#010203"                         # 透明色（胶囊外的区域）
 CAP_FILL = "#FFFFFF"                      # 胶囊填充（Apple 系统白）
@@ -863,11 +924,8 @@ def _wav_bytes(frames):
     return buf.getvalue()
 
 
-def asr_recognize(frames):
-    """Qwen3-ASR HTTP 转写；任何失败返回 None（上层降级 vosk）。"""
-    import urllib.request
-    boundary = "----dshasr%x" % int(time.time() * 1000)
-    wav = _wav_bytes(frames)
+def _asr_multipart(wav, model, language, boundary):
+    """拼 OpenAI 风格 multipart 体：file=speech.wav(audio/wav) / model / language。"""
 
     def part(name, value, filename=None, ctype=None):
         head = '--%s\r\nContent-Disposition: form-data; name="%s"' % (
@@ -880,32 +938,52 @@ def asr_recognize(frames):
         head += "\r\n"
         return head.encode("utf-8") + value + b"\r\n"
 
-    body = (part("file", wav, "speech.wav", "audio/wav")
-            + part("model", b"qwen3-asr")
-            + part("language", b"zh")
+    return (part("file", wav, "speech.wav", "audio/wav")
+            + part("model", model.encode("utf-8"))
+            + part("language", language.encode("utf-8"))
             + ("--%s--\r\n" % boundary).encode("ascii"))
-    req = urllib.request.Request(
-        ASR_TRANSCRIBE_URL, data=body, method="POST",
-        headers={"Content-Type": "multipart/form-data; boundary=%s"
-                 % boundary})
+
+
+def _asr_post(url, wav, model, language, timeout, headers=None, tag="asr"):
+    """POST 一次转写请求并取出 {"text": ...}；HTTP/JSON 失败返回 None。
+
+    本地 llama-server 和云端 OpenAI 兼容服务是**同一个端点协议**，只差 url /
+    超时 / 认证头，所以两条路径共用这一段，避免两边的失败处理慢慢跑偏。
+    """
+    import urllib.request
+    boundary = "----dshasr%x" % int(time.time() * 1000)
+    body = _asr_multipart(wav, model, language, boundary)
+    hdrs = {"Content-Type": "multipart/form-data; boundary=%s" % boundary}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, data=body, method="POST", headers=hdrs)
     try:
-        with urllib.request.urlopen(req, timeout=ASR_TIMEOUT) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             raw = r.read().decode("utf-8", "replace")
     except Exception as e:
-        out("asr http error: %r" % (e,))
+        out("%s http error: %r" % (tag, e))
         return None
     try:
-        text = json.loads(raw).get("text", "") or ""
+        return json.loads(raw).get("text", "") or ""
     except Exception:
-        out("asr bad response: %s" % raw[:200])
+        out("%s bad response: %s" % (tag, raw[:200]))
         return None
-    # 回包形如 'language Chinese<asr_text>今天天气真好。'——剥掉前导提示词
+
+
+def _asr_clean(text):
+    """转写结果后处理（本地/云端**共用**，保证两条路径产物一字不差）。
+
+    - 回包形如 'language Chinese<asr_text>今天天气真好。'——剥掉前导提示词；
+    - 提示词回声过滤：音频里没有清晰语音时，模型可能把 server 的 ASR 提示词
+      原样吐出来（实测 'Transcribe audio to text (language: zh).'），绝不能把
+      这段英文打进输入框；
+    - punct_to_space 开关打开时把标点换成空格。
+
+    注意：流式 partial 与最终结果都必须走这里，否则对账会错。
+    """
     if "<asr_text>" in text:
         text = text.split("<asr_text>", 1)[1]
     text = text.replace("</asr_text>", "").strip()
-    # 提示词回声过滤：音频里没有清晰语音时，模型可能把 server 的 ASR
-    # 提示词原样吐出来（实测 'Transcribe audio to text (language: zh).'），
-    # 绝不能把这段英文打进输入框。
     low = text.lower()
     for echo in ("transcribe audio to text", "perform asr",
                  "transcribe audio", "audio to text"):
@@ -916,6 +994,201 @@ def asr_recognize(frames):
     if punct_space_enabled():
         text = punct_to_space(text)
     return text
+
+
+def asr_recognize_local(frames):
+    """本地 Qwen3-ASR（llama-server 常驻 HTTP）转写；失败返回 None。"""
+    text = _asr_post(ASR_TRANSCRIBE_URL, _wav_bytes(frames),
+                     "qwen3-asr", "zh", ASR_TIMEOUT)
+    return None if text is None else _asr_clean(text)
+
+
+def _asr_is_mimo(base_url, model):
+    """判断这组配置是不是小米 MiMo 方言。
+
+    MiMo 的 ASR **不是** OpenAI 的 /audio/transcriptions（实测该路径 404），
+    而是复用 chat/completions：把 wav 以 base64 塞进 input_audio 内容块，
+    文本结果在 choices[0].message.content。所以两种方言必须分开拼请求。
+
+    判定：接口地址带 xiaomimimo，或模型名以 mimo- 开头（自建反代改了域名时
+    靠模型名兜底）。两个条件都不满足 = 标准 OpenAI 兼容协议。
+    """
+    host = (base_url or "").lower()
+    name = (model or "").lower()
+    return "xiaomimimo" in host or name.startswith("mimo-")
+
+
+def _asr_sse_data(response):
+    """逐个读取 SSE data 事件；不等整个 HTTP 响应结束。"""
+    lines = []
+    for raw in response:
+        line = raw.decode("utf-8-sig").rstrip("\r\n")
+        if not line:
+            if lines:
+                yield "\n".join(lines)
+                lines = []
+        elif line.startswith("data:"):
+            value = line[5:]
+            lines.append(value[1:] if value.startswith(" ") else value)
+    if lines:
+        yield "\n".join(lines)
+
+
+def _asr_mimo_content(content):
+    """兼容字符串与网关返回的 text 内容块。"""
+    if isinstance(content, list):
+        return "".join(p.get("text", "") for p in content
+                       if isinstance(p, dict))
+    return content or ""
+
+
+def _asr_read_mimo_stream(response, on_partial, tag):
+    """消费 chat.completion.chunk；断流时保留已经收到的文字，不重复请求。"""
+    parts = []
+    try:
+        for event in _asr_sse_data(response):
+            if event.strip() == "[DONE]":
+                return "".join(parts).strip()
+            data = json.loads(event)
+            if data.get("error"):
+                raise ValueError("ASR stream returned an error event")
+            choices = data.get("choices") or []
+            if not choices:               # usage / 心跳不含文字
+                continue
+            choice = choices[0]
+            delta = _asr_mimo_content((choice.get("delta") or {}).get("content"))
+            if delta:
+                parts.append(delta)
+                if on_partial("".join(parts)) is False:
+                    out("%s stream stopped by consumer" % tag)
+                    return "".join(parts).strip()
+            if choice.get("finish_reason") is not None:
+                return "".join(parts).strip()
+        raise ValueError("ASR stream ended without a completion marker")
+    except Exception as e:
+        out("%s stream error (%s); keeping %d received chars"
+            % (tag, type(e).__name__, sum(map(len, parts))))
+        return "".join(parts).strip() if parts else None
+
+
+def _asr_post_mimo(url, wav, model, timeout, headers=None, tag="asr mimo",
+                   on_partial=None):
+    """POST 一次 MiMo ASR；可选 SSE 回调，未收到文字便失败时返回 None。
+
+    请求体（实测有效）：
+      {"model": "mimo-v2.5-asr",
+       "messages": [{"role": "user",
+                     "content": [{"type": "input_audio",
+                                  "input_audio": {"data": "<base64>",
+                                                  "format": "wav"}}]}],
+       "max_tokens": 100}
+    ★ 只能有一个 input_audio 块：再塞任何 text part 会被拒（400
+      "ASR request must not include text parts"）。
+    ★ format 必填，否则 400（"format is required when data is bare base64"）。
+    """
+    import base64
+    import urllib.request
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": [{
+            "type": "input_audio",
+            "input_audio": {
+                "data": base64.b64encode(wav).decode("ascii"),
+                "format": "wav",
+            },
+        }]}],
+        "max_tokens": 100,
+    }
+    if on_partial is not None:
+        payload["stream"] = True
+    body = json.dumps(payload).encode("utf-8")
+    hdrs = {"Content-Type": "application/json"}
+    if on_partial is not None:
+        hdrs["Accept"] = "text/event-stream"
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, data=body, method="POST", headers=hdrs)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            if (on_partial is not None
+                    and "text/event-stream" in r.headers.get("Content-Type", "").lower()):
+                return _asr_read_mimo_stream(r, on_partial, tag)
+            # 兼容忽略 stream=true、仍返回完整 JSON 的网关；不重传音频。
+            raw = r.read().decode("utf-8", "replace")
+    except Exception as e:
+        if isinstance(e, urllib.error.HTTPError):
+            e.close()
+        out("%s http error: %r" % (tag, e))
+        return None
+    try:
+        data = json.loads(raw)
+    except Exception:
+        out("%s bad response: %s" % (tag, raw[:200]))
+        return None
+    try:
+        msg = data["choices"][0]["message"]
+    except Exception:
+        out("%s unexpected body: %s" % (tag, raw[:200]))
+        return None
+    return _asr_mimo_content(msg.get("content")).strip()
+
+
+def asr_recognize_cloud(frames, on_partial=None):
+    """云端 ASR：按方言分流到 MiMo（chat/completions）或标准 OpenAI 转写端点。
+
+    - MiMo：POST {base_url}/chat/completions，input_audio(base64 wav)；
+    - 标准：POST {base_url}/audio/transcriptions，multipart
+      file=speech.wav(audio/wav) + model + language。
+    两者都带 Header：Authorization: Bearer {key}（没配 key 就不带，自建服务
+    常常不校验）。
+
+    ★ 任何失败（没配模型 / 网络 / 4xx / 5xx / 超时 / JSON 不合法）只打日志并
+      返回 None —— 上层已有 vosk 降级。**绝不**偷偷改调本地 llama：用户选了
+      云端就是云端，悄悄拉起 800MB 的本地模型既费内存又违背用户的选择。
+    """
+    model = asr_model()
+    if not model:
+        out("asr cloud: asr_model empty -> skip (fill it in settings)")
+        return None
+    base = asr_base_url()
+    key = asr_api_key()
+    headers = {}
+    if key:
+        headers["Authorization"] = "Bearer %s" % key
+    else:
+        out("asr cloud: asr_api_key empty, request without Authorization")
+    wav = _wav_bytes(frames)
+    if _asr_is_mimo(base, model):
+        def partial(raw):
+            # 提示词尚未到齐时先缓冲，避免把 "Tran" 一类半截回声上屏。
+            low = raw.strip().lower()
+            if any(echo.startswith(low) for echo in (
+                    "transcribe audio to text", "perform asr",
+                    "transcribe audio", "audio to text")):
+                return True
+            return on_partial(_asr_clean(raw))
+
+        text = _asr_post_mimo(base + "/chat/completions", wav, model,
+                              ASR_CLOUD_TIMEOUT, headers=headers,
+                              on_partial=partial if on_partial is not None else None)
+    else:
+        text = _asr_post(base + "/audio/transcriptions", wav, model,
+                         asr_language(), ASR_CLOUD_TIMEOUT,
+                         headers=headers, tag="asr cloud")
+    if text is None:
+        return None
+    return _asr_clean(text)
+
+
+def asr_recognize(frames, on_partial=None):
+    """ASR 转写入口：按 asr_backend 分流到本地 / 云端；任何失败返回 None。
+
+    上层（Overlay._recognize）拿到 None 就降级 vosk，所以这里只负责「尽力」，
+    不抛异常、不自己做降级。
+    """
+    if asr_backend() == "cloud":
+        return asr_recognize_cloud(frames, on_partial=on_partial)
+    return asr_recognize_local(frames)
 
 
 # ------------------------------------------------------------- 热键（可配置）
@@ -1256,14 +1529,10 @@ CFG_POLL_S = 0.4                       # 配置热更新 / 录制暂停的检查
 SCAN_SKIP = {0x10, 0x11, 0x12, 0xE7}
 
 
-def _phys_all_down(cache, groups, extra=()):
-    """按轮询缓存判断「每组都有键真的按着」（组内任一两侧即可）。
-
-    extra：被 WinKeyGate 钩子吞掉的 VK —— 它们轮询永远读不到（键没进系统
-    队列），但钩子只在真按下时才喂事件，所以这里直接当成按下。
-    """
+def _phys_all_down(cache, groups):
+    """按轮询缓存判断「每组都有键真的按着」（组内任一两侧即可）。"""
     for g in groups:
-        if not any(cache.get(vk, False) or (vk in extra) for vk in g):
+        if not any(cache.get(vk, False) for vk in g):
             return False
     return bool(groups)
 
@@ -1314,12 +1583,7 @@ def poll_main(detector, stop_evt, on_reload=None):
                 stop_evt.wait(POLL_MS / 1000.0)
                 continue
 
-            # 被 WinKeyGate 吞掉的键（Win 系）轮询读不到，事件由钩子直接喂，
-            # 这里必须跳过，否则会立刻用 d=False 把刚按下的状态覆盖掉。
-            owned = hook_owned_vks()
             for vk in detector.poll_keys():
-                if vk in owned:
-                    continue
                 d = down(vk)
                 if last.get(vk, False) != d:
                     detector.on_key(vk, d)
@@ -1327,9 +1591,8 @@ def poll_main(detector, stop_evt, on_reload=None):
             # 第三键扫描只在「快捷键的键**物理上**确实都按着」时跑：--simulate
             # 是用合成状态驱动的，此时真实按键不能算第三键（否则测试期间用户
             # 敲的字会把录音打断）。线上两种状态本来永远一致，这里是零开销。
-            if detector.needs_scan() and _phys_all_down(
-                    last, detector.groups, owned):
-                skip = detector.scan_skip() | owned
+            if detector.needs_scan() and _phys_all_down(last, detector.groups):
+                skip = detector.scan_skip()
                 for vk in range(8, 256):
                     if vk in skip:
                         continue
@@ -1340,366 +1603,6 @@ def poll_main(detector, stop_evt, on_reload=None):
     except Exception as e:
         out("poller error: %r" % (e,))
     out("keyboard poller stopped")
-
-
-# ------------------------------------------- Win 键抢占（防微信输入法吞掉热键）
-# 微信输入法 3.0（wetype_update.exe）用 WH_KEYBOARD_LL 把 **Ctrl+Win** 整段吞掉
-# 去开它自己的「语音输入」面板：键进不了系统队列，GetAsyncKeyState 也看不到，
-# 本程序的 20ms 轮询于是完全失效（现象：按住没反应，弹的是微信的语音面板）。
-# 修法：用同层钩子把 Win 键抢回来 —— 只在「快捷键需要 Win + 其余修饰键此刻
-# 都按着」时拦下 Win 的按下/抬起，并直接喂给 ChordDetector；其余按键原样放行。
-#
-# 三条纪律（都是踩过的坑，改这里之前先读一遍）：
-#   1. 钩子必须跑在**自带消息循环**的线程上：WH_KEYBOARD_LL 不泵消息就永不回调，
-#      还会把整机输入卡到 LowLevelHooksTimeout（现象：全系统无法输入）。
-#   2. ctypes 必须显式声明 argtypes/restype：x64 下 CallNextHookEx 的 lParam 若被
-#      截成 32 位，会污染下游钩子链（早先版本就是这样把 Win 键弄死的）。
-#   3. 钩子回调里绝不做 IO、不拿锁、不打日志：只读缓存 + GetAsyncKeyState。
-WH_KEYBOARD_LL = 13
-WM_KEYDOWN, WM_KEYUP = 0x0100, 0x0101
-WM_SYSKEYDOWN, WM_SYSKEYUP = 0x0104, 0x0105
-WM_QUIT = 0x0012
-QS_ALLINPUT = 0x04FF
-PM_REMOVE = 0x0001
-# 重装周期：Windows 的低级键盘钩子链是「后装的先被调用」，重装一次就排到链首，
-# 才能先于微信输入法的钩子看到 Win 键。微信输入法自己也会重装（切窗口、关面板
-# 时都会），1.5s 太慢 —— 实测真实按键时会漏，两个语音面板同时弹出来。0.25s
-# 的重装成本可以忽略（SetWindowsHookEx 是微秒级，且重装不产生空窗期）。
-REARM_S = 0.25
-BEAT_S = 300.0                   # 诊断心跳：把钩子计数写进日志（seen/fed）
-WIN_VK_SET = frozenset(WIN_VKS)
-
-
-class KBDLLHOOKSTRUCT(ctypes.Structure):
-    _fields_ = [("vkCode", wt.DWORD), ("scanCode", wt.DWORD),
-                ("flags", wt.DWORD), ("time", wt.DWORD),
-                ("dwExtraInfo", ctypes.c_size_t)]
-
-
-class _MSG(ctypes.Structure):
-    _fields_ = [("hwnd", wt.HWND), ("message", wt.UINT),
-                ("wParam", ctypes.c_size_t), ("lParam", ctypes.c_ssize_t),
-                ("time", wt.DWORD), ("pt", wt.POINT)]
-
-
-_HOOK_GATE = None                # 全局单例；poll_main 读它判断哪些 VK 归钩子管
-
-
-def hook_owned_vks():
-    """钩子自己消化的 VK（被吞掉的键轮询看不到，必须跳过）。"""
-    return _HOOK_GATE.owned() if _HOOK_GATE is not None else frozenset()
-
-
-class WinKeyGate:
-    """把 Win 键从微信输入法的低级键盘钩子手里抢回来。
-
-    只在两种条件下拦键，别的一律放行：
-      * 快捷键里含 win（本机就是 ctrl+win）；
-      * 其余每一组修饰键此刻都按着（ctrl 按着才拦 Win）。
-    拦下的 Win 事件直接喂给 ChordDetector —— 因为被吞掉的键轮询永远看不到，
-    所以这两件事必须在钩子里一起做。副作用：按住 Ctrl 时 Win 组合键
-    （Win+Ctrl+D / Win+Ctrl+←）会失效，这正是「Ctrl+Win 归语音输入」的代价。
-    """
-
-    def __init__(self, detector, stop_evt, log=out):
-        self.detector = detector
-        self.stop_evt = stop_evt
-        self.log = log
-        self.hook = None
-        self.hooks = []              # 历史句柄：换钩子时先装新的、再卸旧的，不留空窗
-        self.thread = None
-        self.tid = 0
-        self.swallowed = set()
-        self._track = {}             # VK -> 吞下时刻（只在钩子里写，释放时打一行时长）
-        self.seq = collections.deque(maxlen=64)   # 钩子看到的事件序列（诊断）
-        self.seen = 0                # 钩子收到的 Win 事件数（诊断用，只加计数不做 IO）
-        self.fed = 0                 # 其中真正喂给检测器的数量
-        self.paused = False          # 设置窗口正在录制新快捷键
-        self._proc_ref = None
-        self._logged_ok = False
-        self._logged_fail = False
-        self._user32 = ctypes.windll.user32
-        self._k32 = ctypes.windll.kernel32
-        self._k32.GetModuleHandleW.argtypes = [wt.LPCWSTR]
-        self._k32.GetModuleHandleW.restype = ctypes.c_void_p
-
-    # ---- 判断 ----
-    def wanted(self):
-        return any(k == "win" for k in self.detector.keys)
-
-    def owned(self):
-        return WIN_VK_SET if self.hook else frozenset()
-
-    def _others_down(self):
-        """除 Win 那组之外，其余每组是否都有键按着（ctrl / alt ...）。"""
-        groups = [g for g in self.detector.groups
-                  if not any(vk in WIN_VK_SET for vk in g)]
-        if not groups:
-            return False
-        gsk = self._user32.GetAsyncKeyState
-        for g in groups:
-            if not any(gsk(vk) & 0x8000 for vk in g):
-                return False
-        return True
-
-    # ---- 钩子回调（必须极快）----
-    def _proc(self, ncode, wparam, lparam):
-        try:
-            if ncode == 0 and not self.paused:
-                kb = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
-                vk = int(kb.vkCode)
-                if vk in WIN_VK_SET:
-                    self.seen += 1
-                    self.seq.append(("W", vk, int(wparam), round(time.time() % 1000, 2)))
-                    if wparam in (WM_KEYDOWN, WM_SYSKEYDOWN):
-                        # 一律喂给检测器（保持原行为：先按 Win 再按 Ctrl 也算长按，
-                        # 此时 Win 已经放行给系统、开始菜单照旧会弹）。
-                        self.fed += 1
-                        self.detector.on_key(vk, True)
-                        if self._others_down():
-                            # 其余修饰键都按着 -> 这是「Ctrl+Win 语音键」，
-                            # 吞掉，别让 Win 键跑去开开始菜单。
-                            self.swallowed.add(vk)
-                            self._track[vk] = time.time()
-                            return 1
-                    elif wparam in (WM_KEYUP, WM_SYSKEYUP):
-                        self.detector.on_key(vk, False)
-                        if vk in self.swallowed:
-                            self.swallowed.discard(vk)
-                            t = self._track.pop(vk, None)
-                            if t:
-                                self.log("gate held Win %.2fs before release"
-                                         % (time.time() - t))
-                            return 1
-        except Exception:
-            pass                         # 钩子里绝不抛：抛了就是整机输入停摆
-        return self._user32.CallNextHookEx(None, ncode, wparam, lparam)
-
-    # ---- 安装 / 卸载（只在钩子线程里调）----
-    def _install(self):
-        u = self._user32
-        u.SetWindowsHookExW.argtypes = [ctypes.c_int, ctypes.c_void_p,
-                                        ctypes.c_void_p, wt.DWORD]
-        u.SetWindowsHookExW.restype = ctypes.c_void_p
-        u.CallNextHookEx.argtypes = [ctypes.c_void_p, ctypes.c_int,
-                                     ctypes.c_ssize_t, ctypes.c_ssize_t]
-        u.CallNextHookEx.restype = ctypes.c_ssize_t
-        u.UnhookWindowsHookEx.argtypes = [ctypes.c_void_p]
-        u.UnhookWindowsHookEx.restype = wt.BOOL
-        if self._proc_ref is None:
-            self._proc_ref = ctypes.WINFUNCTYPE(
-                ctypes.c_ssize_t, ctypes.c_int, ctypes.c_size_t,
-                ctypes.c_ssize_t)(self._proc)
-        # hMod 必须给真实模块句柄：全局 WH_KEYBOARD_LL 传 NULL 时
-        # SetWindowsHookExW 会「成功返回句柄」但回调永不触发（seen 恒 0）。
-        hmod = self._k32.GetModuleHandleW(None)   # 在 kernel32，不在 user32
-        new = u.SetWindowsHookExW(WH_KEYBOARD_LL, self._proc_ref, hmod, 0)
-        if new:
-            old = self.hook
-            self.hook = new
-            self.hooks.append(new)
-            # 先装后卸：新的已经在链首了，再把旧的摘掉。反过来的话（先卸再装）
-            # 从摘掉到装上的那一小段里，钩子链上没有我们 —— 正好按键落在那里，
-            # 微信输入法就把 Win 键拿走开了自己的语音面板。
-            if old:
-                try:
-                    u.UnhookWindowsHookEx(old)
-                except Exception:
-                    pass
-                if old in self.hooks:
-                    self.hooks.remove(old)
-            if not self._logged_ok:
-                self._logged_ok = True
-                self.log("win-key gate installed (preempts WeChat IME voice hotkey)")
-        elif not self._logged_fail:
-            self._logged_fail = True
-            self.log("win-key gate install FAILED err=%d -> poll only"
-                     % ctypes.get_last_error())
-
-    def _uninstall(self):
-        for h in self.hooks:
-            try:
-                self._user32.UnhookWindowsHookEx(h)
-            except Exception:
-                pass
-        self.hooks = []
-        self.hook = None
-        self.swallowed.clear()
-
-    def _rearm(self):
-        if self.paused and self.swallowed:
-            # 进了「设置窗口录制中」：把还按着的 Win 事件补一个抬起，否则检测器
-            # 会一直以为自己还在长按（录制期间没人会替它送 stop）。
-            for vk in list(self.swallowed):
-                self.swallowed.discard(vk)
-                try:
-                    self.detector.on_key(vk, False)
-                except Exception:
-                    pass
-        want = self.wanted()
-        if want:
-            self._install()              # 重装一次 = 排到钩子链首，压住微信输入法
-        elif self.hooks:
-            self._uninstall()
-
-    # ---- 线程：自带消息循环 ----
-    def _run(self):
-        u = self._user32
-        u.PeekMessageW.argtypes = [ctypes.POINTER(_MSG), ctypes.c_void_p,
-                                   ctypes.c_uint, ctypes.c_uint, ctypes.c_uint]
-        u.PeekMessageW.restype = wt.BOOL
-        u.TranslateMessage.argtypes = [ctypes.POINTER(_MSG)]
-        u.DispatchMessageW.argtypes = [ctypes.POINTER(_MSG)]
-        u.DispatchMessageW.restype = ctypes.c_ssize_t
-        u.MsgWaitForMultipleObjects.argtypes = [wt.DWORD, ctypes.c_void_p,
-                                                wt.BOOL, wt.DWORD, wt.DWORD]
-        u.MsgWaitForMultipleObjects.restype = wt.DWORD
-        self.tid = self._k32.GetCurrentThreadId()
-        msg = _MSG()
-        next_rearm = 0.0
-        next_beat = 0.0
-        try:
-            while not self.stop_evt.is_set():
-                now = time.time()
-                if now >= next_beat:
-                    next_beat = now + BEAT_S
-                    self.log("win-key gate alive hook=%s seen=%d fed=%d "
-                             "swallowed=%s paused=%s"
-                             % (bool(self.hook), self.seen, self.fed,
-                                sorted(self.swallowed), self.paused))
-
-                if now >= next_rearm:
-                    next_rearm = now + REARM_S
-                    try:
-                        self.paused = hotkey_recording_active()
-                    except Exception:
-                        self.paused = False
-                    self._rearm()
-                while u.PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_REMOVE):
-                    if msg.message == WM_QUIT:
-                        self._uninstall()
-                        return
-                    u.TranslateMessage(ctypes.byref(msg))
-                    u.DispatchMessageW(ctypes.byref(msg))
-                u.MsgWaitForMultipleObjects(0, None, False, 50, QS_ALLINPUT)
-        except Exception as e:
-            self.log("win-key gate error: %r" % (e,))
-        finally:
-            self._uninstall()
-
-    def start(self):
-        global _HOOK_GATE
-        _HOOK_GATE = self
-        self.thread = threading.Thread(target=self._run, daemon=True)
-        self.thread.start()
-        return self
-
-
-# ------------------------------------------- 微信输入法语音面板：结果侧兜底抑制
-# 为什么光有 WinKeyGate 不够：它抢的是「钩子链首」这个**位置**，而微信输入法自己
-# 也会重装钩子（切输入法、关面板、心跳都会），这个位置是抢来的、不是稳的。真实
-# 按键时偶尔它先拿到 Win 键 —— 于是它的「语音输入」面板和我们的胶囊一起弹出来。
-# 这一层不看键，只看**结果**：本程序这次语音开始之后，屏幕上只要冒出微信输入法的
-# 语音面板就把它按下去。持续清理仅匹配的语音面板窗口，不碰设置页或输入法状态。
-WETYPE_MUTE_WINDOW_S = 12.0      # 保留旧配置兼容
-SW_HIDE = 0
-WM_CLOSE = 0x0010
-_VOICE_ACTIVE_UNTIL = 0.0
-
-
-def mark_voice_active(seconds=WETYPE_MUTE_WINDOW_S):
-    """保留兼容接口；WeType 语音面板现在由精确窗口匹配持续清理。"""
-    global _VOICE_ACTIVE_UNTIL
-    _VOICE_ACTIVE_UNTIL = time.time() + seconds
-
-
-def voice_recently_active():
-    return time.time() < _VOICE_ACTIVE_UNTIL
-
-
-class WeTypeVoiceMute:
-    """持续隐藏并请求关闭微信输入法专用的语音面板窗口。
-
-    仅匹配 wetype.flutter.setting + 精确标题「语音输入」；不触碰输入法列表、候选窗、
-    设置页、语音摘要窗或任何文字输入窗口。窗口管理器会保留已隐藏的 Flutter 窗口，
-    因此持续检查是必要的。
-    """
-
-    def __init__(self, stop_evt, interval=0.08, log=out):
-        self.stop_evt = stop_evt
-        self.interval = interval
-        self.log = log
-        self.thread = None
-        self.hits = 0
-        self.found = []
-        self._seen = set()
-        self._u = ctypes.windll.user32
-        self._prep()
-
-    def _prep(self):
-        u = self._u
-        u.EnumWindows.argtypes = [ctypes.c_void_p, ctypes.c_ssize_t]
-        u.EnumWindows.restype = wt.BOOL
-        u.GetClassNameW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
-        u.GetClassNameW.restype = ctypes.c_int
-        u.GetWindowTextW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
-        u.GetWindowTextW.restype = ctypes.c_int
-        u.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
-        u.ShowWindow.restype = wt.BOOL
-        u.PostMessageW.argtypes = [wt.HWND, wt.UINT, ctypes.c_size_t,
-                                   ctypes.c_ssize_t]
-        u.PostMessageW.restype = wt.BOOL
-        self._cb = ctypes.WINFUNCTYPE(ctypes.c_int, wt.HWND,
-                                      ctypes.c_ssize_t)(self._enum)
-
-    def _text(self, hwnd, fn, n=256):
-        buf = ctypes.create_unicode_buffer(n)
-        fn(wt.HWND(hwnd), buf, n)
-        return buf.value
-
-    def _enum(self, hwnd, lparam):
-        try:
-            cls = self._text(hwnd, self._u.GetClassNameW)
-            if cls.lower() != "wetype.flutter.setting":
-                return True
-            title = self._text(hwnd, self._u.GetWindowTextW)
-            # Hidden Flutter windows are retained by WeType and can be reused.
-            # Match only the actual voice panel; leave settings and text input alone.
-            if title != "语音输入":
-                return True
-            self.found.append((int(hwnd), cls, title))
-        except Exception:
-            pass
-        return True
-
-    def _scan(self):
-        self.found = []
-        try:
-            self._u.EnumWindows(self._cb, 0)
-        except Exception:
-            pass
-        return self.found
-
-    def _run(self):
-        while not self.stop_evt.is_set():
-            try:
-                for hwnd, cls, title in self._scan():
-                    self.hits += 1
-                    if hwnd not in self._seen:
-                        self._seen.add(hwnd)
-                        self.log("wetype voice panel suppressed hwnd=%d "
-                                 "cls=%s title=%s" % (hwnd, cls, title))
-                    self._u.ShowWindow(wt.HWND(hwnd), SW_HIDE)
-                    self._u.PostMessageW(wt.HWND(hwnd), WM_CLOSE, 0, 0)
-            except Exception as e:
-                self.log("wetype mute error: %r" % (e,))
-            self.stop_evt.wait(self.interval)
-
-    def start(self):
-        self.thread = threading.Thread(target=self._run, daemon=True)
-        self.thread.start()
-        return self
-
 
 
 # ----------------------------------------------------------- SendInput 上屏
@@ -3280,8 +3183,14 @@ class Overlay:
         threading.Thread(target=self._warm_asr, daemon=True).start()
 
     def _warm_asr(self):
-        """启动即确保 llama-server 常驻（约 2s），首轮说话零等待。"""
+        """启动即确保 llama-server 常驻（约 2s），首轮说话零等待。
+
+        cloud 模式**不**拉起本地 server：省下约 800MB 内存，云端也用不到它。
+        """
         try:
+            if asr_backend() == "cloud":
+                out("asr warmup skipped: backend=cloud")
+                return
             if asr_alive(0.5):
                 out("asr server already running")
             else:
@@ -3405,6 +3314,10 @@ class Overlay:
 
     # ---- 流式识别：边说边把增量打进目标框 ----
     def _stream_loop(self, gen):
+        if asr_backend() == "cloud":
+            # 云端只在松手后上传一次音频；MiMo 的 SSE 输出由 _recognize 消费。
+            out("recording partials disabled: cloud streams after release")
+            return
         if self.copy_only:
             # 目标根本收不了字：不做流式（也就没有「已上屏」要对账），
             # 松开后一次性复制整段结果。
@@ -3583,19 +3496,75 @@ class Overlay:
             % (trim, (time.time() - t0) * 1000, secs))
         return insert
 
+    def _emit_cloud_partial(self, text, gen):
+        """松手后的云端增量上屏；旧轮次、取消或焦点变化即停止消费。"""
+        with self._emit_lock:
+            if gen != self.rec_gen or self.state != self.PROC:
+                return False
+            if self.copy_only or not text.startswith(self.emitted):
+                return True              # 改写交给最终对账；复制模式只收集全文
+            delta = text[len(self.emitted):]
+        if not delta:
+            return True
+        if not self.no_send and not wait_modifiers_up():
+            out("cloud stream stopped: modifiers still held")
+            return False
+        with self._emit_lock:
+            if (gen != self.rec_gen or self.state != self.PROC
+                    or not self._focus_ok()):
+                out("cloud stream stopped: recording or focus changed")
+                return False
+            if not self.no_send and not send_text(delta):
+                # SendInput 的部分投递无法安全重发，等全文到齐后用剪贴板兜底。
+                self.copy_only = True
+                out("cloud stream send failed -> final clipboard fallback")
+                return True
+            self.emitted += delta
+        out("cloud stream +%d chars" % len(delta))
+        return True
+
     def _recognize(self):
         text = None
         data = b"".join(self.frames)
         backend = ""
-        # 1) 优先 Qwen3-ASR（llama-server 常驻，热请求 ~0.2s）
+        gen = self.rec_gen
+        stream_stopped = False
+
+        def partial(value):
+            nonlocal stream_stopped
+            if not self._emit_cloud_partial(value, gen):
+                stream_stopped = True
+                return False
+            return True
+        # 1) 优先 Qwen3-ASR（llama-server 常驻，热请求 ~0.2s）／云端
+        #    本地要先看 server 活着，云端没有这个前置条件 —— 若沿用 asr_alive()
+        #    判断，云端模式下它永远为假，云端识别会被整个跳过。
+        cloud = asr_backend() == "cloud"
         try:
-            if asr_alive(0.5):
-                text = asr_recognize(self.frames)
+            if cloud or asr_alive(0.5):
+                if cloud and not self.copy_only:
+                    text = asr_recognize(self.frames, on_partial=partial)
+                else:
+                    text = asr_recognize(self.frames)
                 if text is not None:
-                    backend = "qwen3-asr"
+                    backend = "cloud-asr" if cloud else "qwen3-asr"
         except Exception as e:
             out("asr recognize error: %r" % (e,))
             text = None
+        if cloud:
+            with self._emit_lock:
+                if gen != self.rec_gen or self.state != self.PROC:
+                    return
+            if not stream_stopped and not self.copy_only and not self._focus_ok():
+                stream_stopped = True
+        if stream_stopped:
+            with self._emit_lock:
+                if gen != self.rec_gen or self.state != self.PROC:
+                    return
+                self.emitted = ""
+            # 焦点变化/取消后不补发尾巴，也不再启动另一轮识别。
+            self.q.put(("result", {"display": text or "", "send": "", "kept": 0}))
+            return
         # 2) 降级 vosk（server 没起来 / HTTP 失败）
         if text is None:
             text = ""
@@ -3617,7 +3586,7 @@ class Overlay:
             out("backend=%s chars=%d" % (backend, len(text)))
         if self.copy_only:
             # 焦点不在输入框：一个字都不注入，整段复制进剪贴板，UI 线程弹「已复制」。
-            # （copy_only 时流式是关的，emitted 必为空，所以没有对账要跑。）
+            # 流式投递失败也从这里兜底；不重发可能已经落地的字符。
             copied = bool(text) and (not self.no_send) and set_clipboard_text(text)
             out("clipboard fallback: %s chars, copied=%s"
                 % (len(text or ""), copied))
@@ -3644,11 +3613,17 @@ class Overlay:
         # （流式前缀一致时 send 为空但依然算成功，不能判成空结果）
         self.q.put(("result", {"display": text or "",
                                "send": send_part,
-                               "kept": 0}))
+                               "kept": 0, "cloud_gen": gen if cloud else None}))
 
     def _on_result(self, payload):
         if isinstance(payload, str):        # 兼容旧载荷
             payload = {"display": payload, "send": payload, "kept": 0}
+        cloud_gen = payload.get("cloud_gen")
+        if cloud_gen is not None:
+            if cloud_gen != self.rec_gen or self.state != self.PROC:
+                return
+            if not self._focus_ok():
+                payload = dict(payload, send="")
         display = payload.get("display", "")
         send_part = payload.get("send", "")
         kept = payload.get("kept", 0)
@@ -3694,9 +3669,6 @@ class Overlay:
 
     # ---- 长按事件入口（轮询线程投递，主线程消费） ----
     def on_chord(self, kind):
-        # 记一笔「本程序正在做语音输入」：微信输入法语音面板抑制器据此决定动手
-        # （只在我们的会话期间动手，别的时候不碰人家的窗口）。
-        mark_voice_active()
         self.q.put((kind, None))
 
     def _on_chord(self, kind):
@@ -4331,6 +4303,8 @@ def main():
         out("another instance running, exit")
         return 0
 
+    # 先用一行日志说清这次用的是哪个 ASR 后端（cloud 会打出 url/model，但不打 key）
+    log_asr_backend()
     ov = Overlay(no_send=simulate or opaque or toast is not None, opaque=opaque,
                  force_canvas=canvas)
     # 打包成 exe 后，规则表是靠 PyInstaller 一起塞进单文件的；万一没塞进去，
@@ -4353,14 +4327,6 @@ def main():
     threading.Thread(target=poll_main, args=(det, stop_evt,
                                              make_hotkey_reloader(det)),
                      daemon=True).start()
-    # 快捷键里含 Win 时，把 Win 键从微信输入法的低级键盘钩子手里抢回来
-    # （否则它先吞掉 Ctrl+Win 去开自己的语音面板，本程序连键都看不到）。
-    # 不含 Win 的快捷键不需要，WinKeyGate 自己会判断要不要装。
-    gate = WinKeyGate(det, stop_evt).start()
-    # 结果侧兜底：钩子链首的位置是抢来的、不是稳的，微信输入法偶尔仍会先拿到
-    # Win 键并弹自己的语音面板。这里在本程序语音期间把它一露头就收掉。
-    mute = WeTypeVoiceMute(stop_evt).start()
-
     if simulate:
         # 自动化测试：模拟长按「配置里的键」-> 松开，完整走一轮（不上屏）
         pressed = [g[0] for g in det.groups]   # 每组取一个 VK（修饰键取左侧）

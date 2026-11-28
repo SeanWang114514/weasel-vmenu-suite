@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <PublishSingleFile>true</PublishSingleFile>
+    <SelfContained>true</SelfContained>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <AssemblyName>RimeDictionaryManager</AssemblyName>
+    <RootNamespace>RimeDictionaryManager</RootNamespace>
+    <PublishTrimmed>false</PublishTrimmed>
+    <DebugType>none</DebugType>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="dict-manager.ps1" LogicalName="RimeDictionaryManager.dict-manager.ps1" />
+    <Content Include="clipboard.lua" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="favorite.lua" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="rime_ice.custom.yaml" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="favorites.dict.yaml" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

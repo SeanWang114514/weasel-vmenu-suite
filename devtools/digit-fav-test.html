@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>DIGIT FAV TEST</title>
+<style>
+  body { font: 15px/1.5 system-ui, "Microsoft YaHei"; margin: 0; padding: 10px; background: #101418; color: #e8eef5; }
+  h1 { font-size: 17px; margin: 0 0 8px; color: #7fd1ff; }
+  textarea { width: 100%; height: 90px; box-sizing: border-box; font: 20px Consolas, monospace;
+             background: #1b2128; color: #fff; border: 2px solid #3a4653; border-radius: 6px; padding: 6px; }
+  #mirror { margin-top: 8px; padding: 10px; border-radius: 6px; background: #000;
+            color: #6cff6c; font: 24px/1.5 Consolas, monospace; white-space: pre-wrap; word-break: break-all;
+            min-height: 70px; }
+  #raw { margin-top: 6px; color: #ffd479; font: 20px/1.5 Consolas, monospace; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>DIGIT FAV TEST</h1>
+<textarea id="t" autofocus placeholder="type digits here"></textarea>
+<div id="mirror">MIRROR: &gt;&gt;&gt;&lt;&lt;&lt; len=0</div>
+<div id="raw">RAW: &gt;&gt;&gt;&lt;&lt;&lt; len=0</div>
+<script>
+  const t = document.getElementById('t'), m = document.getElementById('mirror'), r = document.getElementById('raw');
+  function upd() {
+    m.textContent = 'MIRROR: >>>' + t.value + '<<<  len=' + t.value.length;
+    r.textContent = 'RAW: >>>' + t.value + '<<<  len=' + t.value.length;
+  }
+  t.addEventListener('input', upd);
+  window.addEventListener('load', function () { t.focus(); upd(); });
+  update = upd;
+</script>
+</body>
+</html>
