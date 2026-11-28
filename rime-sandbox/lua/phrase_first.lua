@@ -44,90 +44,208 @@ local function is_phrase(cand)
   return cjk >= 2
 end
 
+local function is_single_cjk(cand)
+  local text = cand.text
+  if type(text) ~= "string" or utf8.len(text) ~= 1 then return false end
+  local cp = utf8.codepoint(text)
+  return (cp >= 0x4E00 and cp <= 0x9FFF) or (cp >= 0x3400 and cp <= 0x4DBF)
+end
+
+local function has_cjk(text)
+  if type(text) ~= "string" then return false end
+  for p in utf8.codes(text) do
+    local cp = utf8.codepoint(text, p)
+    if (cp >= 0x4E00 and cp <= 0x9FFF) or (cp >= 0x3400 and cp <= 0x4DBF) then
+      return true
+    end
+  end
+  return false
+end
+
+local function is_english(cand)
+  local text = cand.text
+  return type(text) == "string"
+    and text:match("^[A-Za-z][A-Za-z0-9 .'+%-%_&/@#()]*$") ~= nil
+end
+
+local function is_completion(cand)
+  return cand.type == "completion"
+end
+
+local function normalize_code(text)
+  if type(text) ~= "string" then return "" end
+  return text:gsub("[%s']", ""):lower()
+end
+
+-- 符号词库同时服务于 v 符号面板和普通候选流。
+-- 普通拼音输入时，像 ∫、ι 这类异常数学/希腊符号不应混进候选；
+-- v 模式在本滤镜之前直接放行，所以仍可正常输入这些符号。
+local function is_bad_symbol_candidate(cand)
+  local text = cand.text
+  if type(text) ~= "string" or text == "" then return false end
+  if not utf8.len(text) then return true end
+  if text:find("∫", 1, true) ~= nil then return true end
+  for p in utf8.codes(text) do
+    local cp = utf8.codepoint(text, p)
+    if (cp >= 0x0370 and cp <= 0x03FF)   -- Greek and Coptic（ι 等）
+        or (cp >= 0x1F00 and cp <= 0x1FFF) -- Greek Extended
+    then
+      return true
+    end
+  end
+  return false
+end
+
+local function is_full_raw_chinese(cand, raw)
+  if is_completion(cand) or not has_cjk(cand.text) then return false end
+  if cand.start ~= 0 or cand._end ~= #raw then return false end
+  local preedit = cand.preedit
+  return type(preedit) == "string" and normalize_code(preedit) == normalize_code(raw)
+end
+
+local function is_exact_english(cand, raw)
+  if type(raw) ~= "string" or not raw:match("^[A-Za-z]+$") then return false end
+  local text, preedit = cand.text, cand.preedit
+  if is_completion(cand) or not is_english(cand) then return false end
+  if type(preedit) ~= "string" then return false end
+  return preedit:gsub("[%s']", ""):lower() == raw:lower()
+end
+
+-- 拼音首字母简写不能作为精确中文词条命中的证据（如 and → an d）。
+local function has_full_syllables(preedit)
+  for syllable in preedit:lower():gmatch("[^%s']+") do
+    if #syllable == 1 then
+      if not ("aoemn"):find(syllable, 1, true) then return false end
+    elseif not syllable:find("[aeiouv]") and
+        syllable ~= "ng" and syllable ~= "hm" and syllable ~= "hng" then
+      return false
+    end
+  end
+  return true
+end
+
 function M.init(env)
   local config = env.engine.schema.config
   local ns = (env.name_space or "phrase_first"):gsub("^*", "")
   -- 窗口大小：每次按键最多缓存多少个候选做重排
-  M.limit = config:get_int(ns .. "/limit") or 100
-  if M.limit < 9 then M.limit = 9 end
+  env.phrase_limit = config:get_int(ns .. "/limit") or 96
+  env.phrase_limit = math.max(9, math.min(100, env.phrase_limit))
 end
 
 function M.func(input, env)
-  local limit = M.limit or 100
-  local head = {}
-  for cand in input:iter() do
-    head[#head + 1] = cand
-    if #head >= limit then break end
-  end
-
-  -- 判定只做一次（每键最多 100 次扫描，避免重复 utf8 遍历拖慢打字）
-  local flag = {}
-  local phrase_count = 0
-  for i = 1, #head do
-    flag[i] = is_phrase(head[i])
-    if flag[i] then phrase_count = phrase_count + 1 end
-  end
-  -- 窗口里一个词组都没有 = 无可重排，原样放行（绝大多数日常输入走这条快路径）
-  if phrase_count == 0 then
-    for i = 1, #head do yield(head[i]) end
+  local raw = env.engine.context.input or ""
+  if core.mode_of(raw) or raw:match("^[uv]") or not raw:match("^[a-z][a-z' ]*$") then
     for cand in input:iter() do yield(cand) end
     return
   end
 
-  -- [第二十五轮·问题2] 首位已经把整串输入完整读出来时，不再前置词组。
-  -- 用户报障（原话）：「再输入如 jian 的拼音的时候会默认在 ji 和 an 中分开
-  --   无法轻易输入'键'」。
-  -- 根因：`jian` 本身就是一条完整读音（键）。词组前置把「积案（ji an）」提到第 1 位后，
-  --   预选拼读跟着首位候选走（librime composition.cc GetPreedit 直接取 cand.preedit()），
-  --   预编辑区从 `jian` 变成 `ji an` —— 既把整串拆开，又把自然首选「键」埋到第 9。
-  -- 跳过条件（三条同时成立 → 原样保持 librime 排序，不做前置）：
-  --   ① 首位不是词组（是词组的话它本来就在第 1 位，前置无害，不用跳）；
-  --   ② 首位 start==0 且 _end == #输入（把整串完整覆盖，没有尾巴）；
-  --   ③ 首位的 preedit 里没有音节分隔符（空格 / 撇号 —— speller delimiter 是 " '"），
-  --      即整串就是一个单音节读法。
-  -- 这样 `ceshi` / `zhongguo` 这类「首位只读了半个输入」的照常前置（测试 / 中国 提前），
-  --   而 `jian`→键、`xian`→先、`apple`→apple 保持原顺序，预编辑不再被拆开。
-  if not flag[1] then
-    local raw = nil
-    pcall(function() raw = env.engine.context.input end)
-    local skip = false
-    if type(raw) == "string" and raw ~= "" then
-      local ok_s, st = pcall(function() return head[1].start end)
-      local ok_e, en = pcall(function() return head[1]._end end)
-      st = ok_s and tonumber(st)
-      en = ok_e and tonumber(en)
-      if st == 0 and en == #raw then
-        local ok_p, pe = pcall(function() return head[1].preedit end)
-        if not (ok_p and type(pe) == "string"
-            and (pe:find(" ", 1, true) or pe:find("'", 1, true))) then
-          skip = true
-        end
+  local limit = env.phrase_limit or 96
+  local it, state, ctrl = input:iter()
+  local function next_cand()
+    local cand = it(state, ctrl)
+    ctrl = cand
+    return cand
+  end
+  local head = {}
+  local scanned = 0
+  while #head < limit and scanned < limit * 2 do
+    local cand = next_cand()
+    if cand == nil then break end
+    scanned = scanned + 1
+    if not is_completion(cand) and not is_bad_symbol_candidate(cand) then
+      head[#head + 1] = cand
+    end
+  end
+
+  -- 精确英文保留原有优先级，完整的中文词条（例如 rang → 让）仍优先。
+  -- 缩写拼成的整句不是中文词条命中（hello → 合理了哦）；这类候选
+  -- 放在精确英文后，仍保留为关闭英文候选时的中文回退。
+  local full_chinese = false
+  local unsplit = {}
+  for i = 1, #head do
+    local cand = head[i]
+    if is_full_raw_chinese(cand, raw) then
+      if is_single_cjk(cand) and cand.preedit == raw and has_full_syllables(raw) then
+        unsplit[cand] = true
+        full_chinese = true
+      elseif cand.type ~= "sentence" and has_full_syllables(cand.preedit) then
+        full_chinese = true
       end
     end
-    if skip then
-      core.debug_log(("[vmenu] 词组前置跳过：整串单音节 <%s>（输入 %s）"):format(
-        tostring(head[1].text), raw))
-      for i = 1, #head do yield(head[i]) end
-      for cand in input:iter() do yield(cand) end
-      return
+  end
+  local exact
+  for i = 1, #head do
+    if is_exact_english(head[i], raw) then
+      exact = table.remove(head, i)
+      break
     end
+  end
+  if exact and not full_chinese then
+    yield(exact)
+    for i = 1, #head do
+      if not is_completion(head[i]) and not is_bad_symbol_candidate(head[i]) then
+        yield(head[i])
+      end
+    end
+    for cand in next_cand do
+      if not is_completion(cand) and not is_bad_symbol_candidate(cand) then
+        yield(cand)
+      end
+    end
+    return
+  end
+  -- 有完整中文候选时只改变优先级，不丢掉精确英文候选；把它放回普通候选流，
+  -- 这样 rang → 让 时中文在前，Range 仍可在后续候选中选择。
+  if exact then head[#head + 1] = exact end
+
+  -- 稳定分层：完整匹配的中文候选 → 其它中文词组 → 其它候选 → 其它单字。
+  -- 完整匹配的单字与词组保留引擎权重顺序（如 yue → 越、余额），
+  -- 避免单字强制前置盖过词组权重；完整匹配仍优先于残缺拼音候选。
+  local full_match, phrase, other, single = {}, {}, {}, {}
+  for i = 1, #head do
+    local cand = head[i]
+    if unsplit[cand] then
+      -- Keep a complete single syllable ahead of an alternative split.
+    elseif (is_single_cjk(cand) or is_phrase(cand)) and is_full_raw_chinese(cand, raw) then
+      full_match[#full_match + 1] = cand
+    elseif is_phrase(cand) then
+      phrase[#phrase + 1] = cand
+    elseif is_single_cjk(cand) then
+      single[#single + 1] = cand
+    else
+      other[#other + 1] = cand
+    end
+  end
+  -- 窗口里没有需要分层的中文候选时，原样放行。
+  if next(unsplit) == nil and #full_match == 0 and #phrase == 0 and #single == 0 then
+    for i = 1, #head do yield(head[i]) end
+    for cand in next_cand do
+      if not is_completion(cand) and not is_bad_symbol_candidate(cand) then
+        yield(cand)
+      end
+    end
+    return
   end
 
   -- 诊断：确实发生了「词组被提到单字前面」才记一条（避免每键都写日志）
-  if phrase_count > 0 and not flag[1] then
-    core.debug_log(("[vmenu] 词组前置：窗口 %d、词组 %d 个，原首位 <%s>"):format(
-      #head, phrase_count, tostring(head[1].text)))
+  if (#phrase > 0 and not is_phrase(head[1])) or #full_match > 0 then
+    core.debug_log(("[vmenu] 候选分层：窗口 %d、完整匹配 %d 个、其它词组 %d 个、单字 %d 个，原首位 <%s>"):format(
+      #head, #full_match, #phrase, #single, tostring(head[1].text)))
   end
 
-  -- 稳定划分：词组原顺序在前，其余（单字 / 英文 / 标点）原顺序在后
   for i = 1, #head do
-    if flag[i] then yield(head[i]) end
+    if unsplit[head[i]] then yield(head[i]) end
   end
-  for i = 1, #head do
-    if not flag[i] then yield(head[i]) end
+  for i = 1, #full_match do yield(full_match[i]) end
+  for i = 1, #phrase do yield(phrase[i]) end
+  for i = 1, #other do yield(other[i]) end
+  for i = 1, #single do yield(single[i]) end
+  -- 窗口之外的候选：使用同一迭代器续流，保持顺序
+  for cand in next_cand do
+    if not is_completion(cand) and not is_bad_symbol_candidate(cand) then
+      yield(cand)
+    end
   end
-  -- 窗口之外的候选：Translation 的位置已经推进到这里，再 iter 一次即可续上
-  for cand in input:iter() do yield(cand) end
 end
 
 return M

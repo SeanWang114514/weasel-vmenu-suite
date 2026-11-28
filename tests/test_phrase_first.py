@@ -1,11 +1,11 @@
 import ctypes
-import shutil
-import tempfile
+import sys
 from pathlib import Path
 
 
-DLL = Path(r"C:\Program Files\Rime\weasel-0.17.4\rime.dll")
-LUA = Path(__file__).resolve().parents[1] / "rime-sandbox" / "lua" / "phrase_first.lua"
+DLL = Path(sys.argv[1])
+LUA = (Path(sys.argv[2]) if len(sys.argv) > 2 else
+       Path(__file__).resolve().parents[1] / "rime-sandbox" / "lua" / "phrase_first.lua")
 
 
 def main():
@@ -21,8 +21,6 @@ def main():
 
     state = lib.luaL_newstate()
     lib.luaL_openlibs(state)
-    temp_lua = Path(tempfile.gettempdir()) / "phrase_first_repo_test.lua"
-    shutil.copyfile(LUA, temp_lua)
     source = r'''
 package.preload.vmenu_core = function()
   return {
@@ -30,7 +28,9 @@ package.preload.vmenu_core = function()
     debug_log = function() end,
   }
 end
-local m = dofile("LUA_PATH")
+local m = (function()
+LUA_BODY
+end)()
 local function c(text, preedit, cand_type, start, en)
   return {text=text, preedit=preedit, type=cand_type, start=start or 0, _end=en}
 end
@@ -94,7 +94,14 @@ out = run("jian", {
   c("积案", "ji an", "sentence", 0, 4),
 })
 assert(out[1] == "键", "complete single-syllable reading was split by phrase reordering")
-'''.replace("LUA_PATH", str(temp_lua).replace("\\", "/"))
+
+out = run("hello", {
+  c("Hello", "hello", "table", 0, 5),
+  c("河", "he", "sentence", 0, 2),
+  c(string.char(255), "he", "table", 0, 2),
+})
+assert(table.concat(out, ",") == "Hello,河", "exact English erased usable Chinese fallback")
+'''.replace("LUA_BODY", LUA.read_text(encoding="utf-8-sig"))
     try:
         code = source.encode("utf-8")
         result = lib.luaL_loadstring(state, code)
@@ -103,8 +110,7 @@ assert(out[1] == "键", "complete single-syllable reading was split by phrase re
         assert result == 0, lib.lua_tolstring(state, -1, None).decode("utf-8", "replace")
     finally:
         lib.lua_close(state)
-        temp_lua.unlink(missing_ok=True)
-    print("PASS phrase_first: English completion suppression, exact-English isolation, stable single-char demotion, full-syllable protection")
+        print("PASS phrase_first: English completion suppression, exact-English isolation, stable single-char demotion, full-syllable protection")
 
 
 if __name__ == "__main__":
