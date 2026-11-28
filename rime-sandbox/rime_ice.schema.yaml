@@ -422,6 +422,7 @@ speller:
     # iang
     - derive/([qjlxn])iang$/$1aing/
     - derive/([qjlxn])iang$/$1inag/
+    - derive/^([qjlxn])iang$/$1iagn/  # xiagn → xiang
     # ua
     - derive/([g|k|h|zh|sh])ua$/$1au/
     # uai

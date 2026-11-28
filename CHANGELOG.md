@@ -3,6 +3,10 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 本项目在真机（Windows 11 + Weasel 0.17.4 + librime 1.13.1 + rime-ice）上验证。
 
+## 未发布
+
+- 全拼容错：`iang` 韵母支持末尾 `ng` 误打成 `gn`，如 `xiagn` → `xiang`、`liagn` → `liang`。沿用雾凇的本地拼写规则，不需要联网。
+
 ## [0.2.40] - 2026-10-31
 
 ### 新增 · 语音识别可在「本地模型」与「云端 ASR」之间切换
