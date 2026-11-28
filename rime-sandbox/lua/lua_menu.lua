@@ -43,7 +43,7 @@ local function yield_menu(seg)
   yield(item(seg, "vmenu", "设置", "图形窗口"))
   yield(item(seg, "vmenu", "剪贴板", "历史"))
   yield(item(seg, "vmenu", "快捷输入", "计算 · 日期"))
-  yield(item(seg, "vmenu", "常用语", "快捷内容"))
+  yield(item(seg, "vmenu", "常用语（f 输入数字编码）", "快捷内容"))
   -- [符号面板] v5：新面板（大栏 + 4×9 小栏，按 5 进入）；
   -- 原来的「原符号」顺延为第 6 项（内部仍 = 选中后 set_raw + 回到 v，行为不变）。
   yield(item(seg, "vmenu", "符号面板", "字符 · 颜文字"))
@@ -248,6 +248,13 @@ local function gen(input, seg, env)
 
   if mode == "clip" then
     yield_clip_list(seg, 0, false)
+    return
+  end
+
+  if mode == "numfav" then
+    local digits = code:sub(3)
+    local hit = core.fav_exact(digits)
+    yield(item(seg, "vmenu", hit and "回车插入常用语" or "输入数字常用语编码", digits))
     return
   end
 

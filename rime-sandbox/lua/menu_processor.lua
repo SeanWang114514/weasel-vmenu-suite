@@ -3,32 +3,6 @@
 -- 整个处理体用 pcall 包裹：任何异常都退化为「不处理」，绝不阻塞输入。
 local core = require("vmenu_core")
 
--- [第二十五轮·问题5 关联] ASCII 标点键名（librime KeyEvent::repr 的 X keysym 名，
--- 见 librime key_table.cc 的 key_names 表：`.` → period、`,` → comma、`?` → question …）。
--- 纯数字编码输入时这些键必须**先把数字原样上屏**再放行（见数字分支里的
--- 「数字标点先上屏」）：候选栏现在始终有一条「常用语预览」，librime 的 punctuator
--- 提交的是「当前选中的候选」，不拦的话 `13` + `.` 会把整条常用语打出去。
-local PUNCT_KEYS = {
-  exclam = true, quotedbl = true, numbersign = true, dollar = true,
-  percent = true, ampersand = true, apostrophe = true, quoteright = true,
-  parenleft = true, parenright = true, asterisk = true, comma = true,
-  period = true, slash = true, colon = true, semicolon = true,
-  less = true, greater = true, question = true, at = true,
-  bracketleft = true, backslash = true, bracketright = true,
-  asciicircum = true, underscore = true, grave = true,
-  braceleft = true, bar = true, braceright = true, asciitilde = true,
-}
-
--- 三个「数字分隔符」标点（rime_ice 的 punctuator/digit_separators: ",.:"）：
--- {ASCII 原字符, 半角/全角成形文本}。这三个在空输入下会走 librime 的
--- ConvertDigitSeparator（读提交历史），纯数字上屏后放行它会留下 ".1" 这种
--- 组合垃圾 —— 所以数字编码场景里由我们把「数字+标点」一次算好上屏（见数字分支）。
-local DIGIT_SEP_PUNCT = {
-  period = { ".", "。" },
-  comma  = { ",", "，" },
-  colon  = { ":", "：" },
-}
-
 -- [诊断·分段耗时] 由最外层包装函数在每次按键前置空/新建，handle 在关键分段打点。
 -- 只有整键 ≥5ms 时才会被拼进日志（限速 1 条/秒），平时只是几次 os.clock 调用（µs 级）。
 local PH = nil
@@ -47,7 +21,7 @@ end
 -- 「这个输入是不是 v 功能」：菜单 v / 剪贴板 vclip / 快捷输入 vqi / 常用语 vfav / 设置 vset… / 符号面板 vpick
 -- 用来把「退格 = 整条取消」「空格/回车不泄内部编码」的作用范围限制在 v 功能里。
 local function is_v_func(s)
-  if s == "v" then return true end
+  if s == "v" or s:match("^vn%d*$") then return true end
   return s:sub(1, 5) == "vclip" or s:sub(1, 3) == "vqi"
     or s:sub(1, 4) == "vfav" or s:sub(1, 4) == "vset"
     or s:sub(1, 5) == "vpick"
@@ -189,132 +163,30 @@ local function handle(key, env)
     return 2
   end
 
-  -- ===== 纯数字常用语编码（如 131）：**必须排在翻页 / 方格之前** =====
-  -- 用户诉求（第二十轮，原话）：
-  --   「输入数字的时候会变成候选状态，也就是无法在输入如 13 的时候直接按 "-" 等按键在后面
-  --     插入一个 "-"，但是要保留数字作为常用语的编码（如常用语 13122500717 在输入 131 的时候
-  --     会在候选词中显示，但是有且只有在输入回车后才会输入完整的常用语，输入 1 等词的时候
-  --     不会输入而是正常地加在后面）」
-  -- 于是这里的规则：
-  --   ① 数字还能延长编码（仍是某条纯数字编码的前缀）→ 并进输入框（照旧）；
-  --   ② 已经延长不了（例如 131 之后再按 3）→ **不再交给选字键去选候选**（否则会把整条
-  --      常用语直接打出去），而是把「已输入的数字 + 这个数字」原样上屏 = 正常地加在后面；
-  --   ③ 符号键（- = +）→ 先把已输入的数字上屏，再插入符号（13 + - → 13-）；
-  --      其它标点（. , ? …）也要先拦下来把数字上屏（见下面「数字标点先上屏」）——
-  --      第二十一轮删掉 digit_cand 之后旧注释「数字占候选第 1 位所以标点提交数字」
-  --      已经不成立：第二十五轮起候选栏有「常用语预览」，punctuator 提交的
-  --      「当前选中的候选」会变成整条常用语，必须由这里先斩断。
-  --   ④ 回车仍然是**唯一**把整条常用语上屏的按键（见下面的 Return 分支）。
-  -- 放在最前面的原因：下面的翻页分支会把 `-`/`=` 吃掉（第二十轮已收窄，但数字编码这条
-  -- 路径必须优先），而「- 插不进去」正是用户报的问题。
-  if (cur == "" or cur:match("^%d+$")) and not core.raw(ctx) then
-    local sym = nil
-    if repr:match("^%d$") then
-      local ok_pre, is_pre = pcall(core.digit_prefix, cur .. repr)
-      if ok_pre and is_pre then
-        ctx:push_input(repr)
-        return 1
-      end
-      if cur == "" then
-        -- 输入还是空的、而这个数字开不了任何数字编码 → 交给原生（照旧直接上屏）
-        return 2
-      end
-      sym = repr
-    elseif cur ~= "" then
-      if repr == "minus" or repr == "KP_Subtract" then
-        sym = "-"
-      elseif repr == "equal" or repr == "KP_Equal" then
-        sym = "="
-      elseif repr == "plus" or repr == "KP_Add" then
-        sym = "+"
-      end
-    end
-    if sym then
-      core.debug_log("[vmenu] 数字编码直接上屏 <" .. cur .. sym .. ">")
-      local ok_commit = pcall(function()
-        env.engine:commit_text(cur .. sym)
-        ctx:clear()
-      end)
-      if ok_commit then return 1 end
-    end
-    -- [第二十二轮] 纯数字编码输入时，空格不应提交常用语候选。
-    -- 用户诉求：「只有在按下enter才输入候选词 其他的如123或空格都没有」。
-    -- 数字键已经由上面处理了（能延伸就并入，不能就上屏数字+插符号），
-    -- 空格在这里拦截：不让它落到 selector 里去提交候选。
-    if cur ~= "" and cur:match("^%d+$") and repr == "space" then
-      local ok_pre2, is_pre2 = pcall(core.digit_prefix, cur)
-      if ok_pre2 and is_pre2 then
-        return 1  -- 吞掉空格，不做任何事
-      end
-    end
-    -- [第二十五轮·问题5 关联] 纯数字编码 + 标点：先把数字原样上屏，标点再交给原方案。
-    -- 使用说明 372 行：`13` 再按 `.` → `13。`（先上屏数字，再插符号）。
-    -- 为什么必须拦：候选栏现在始终有一条「常用语预览」（问题3/5 的修复），
-    -- librime 的 punctuator 提交的是**当前选中的候选**（punctuator.cc →
-    -- ConfirmUniquePunct → ConfirmCurrentSelection → OnSelect → _auto_commit →
-    -- Context::Commit → Composition::GetCommitText 取第 1 段的选中候选）——
-    -- 不拦的话上屏的会是整条常用语 `13122500717。` 而不是 `13。`
-    -- （第二十轮 digit_cand 还在时靠「数字候选占第 1 位」侥幸正确，
-    --   二十一轮删掉后当时候选栏是空的也没炸，第五轮预览一上就必然炸）。
-    -- 分两种放法：
-    --   ① `,` `.` `:`（方案 punctuator/digit_separators: ",.:"）：**数字+标点一起算好上屏**、
-    --      吞掉按键。原因：先把数字上屏再放行标点的话，librime 会走 ConvertDigitSeparator
-    --      （提交历史里上一条是「数字 raw」→ is_after_number 命中 → PushInput 后 Forward），
-    --      标点留在输入框里组成 ".1" 这种垃圾，后续数字再从它身上撞出一串错字（实测回归）。
-    --      半角/全角两种形状下这三个的成形文本相同（rime_ice：`，。：`），ascii_punct 开着才用原字符。
-    --   ② 其余标点（? ! < > / …）：数字先上屏、清空输入，然后 return 2 放行 ——
-    --      punctuator 在**空输入**下走通用路径（ConvertDigitSeparator 只认上面三个），
-    --      正常确认候选插入全角标点 → `13？`。
-    -- 回车不受影响（CommitRawInput 先弹掉未确认段，落回的是字面数字），
-    -- `-`/`=`/`+` 上面的 sym 分支已经先返回，也走不到这里。
-    if cur ~= "" and cur:match("^%d+$") and PUNCT_KEYS[repr] then
-      local sep = DIGIT_SEP_PUNCT[repr]
-      if sep then
-        local ok_a, ascii = pcall(function() return ctx:get_option("ascii_punct") end)
-        local text = (ok_a and ascii) and sep[1] or sep[2]
-        local ok_pd = pcall(function()
-          env.engine:commit_text(cur .. text)
-          ctx:clear()
-        end)
-        if ok_pd then
-          core.debug_log("[vmenu] 数字标点一起上屏 <" .. cur .. text .. ">")
-          return 1
-        end
-      else
-        local ok_pd = pcall(function()
-          env.engine:commit_text(cur)
-          ctx:clear()
-        end)
-        if ok_pd then
-          core.debug_log("[vmenu] 数字标点先上屏数字 <" .. cur .. " " .. tostring(repr) .. ">")
-          return 2
-        end
-      end
-    end
+  -- v f enters explicit numeric phrase input. Bare digits never start composition.
+  if cur == "v" and repr == "f" then
+    replace_input(ctx, "vn")
+    return 1
   end
-
-  -- ===== 数字编码「光标逃逸」：← 已经顶到输入框最左边时，放行给应用 =====
-  -- 用户诉求（第二十四轮，原话）：
-  --   「比如输入 这是测试1 之后光标在1的位置无法直接移到测试中间的位置」
-  -- 根因：打完中文后敲的数字会停在「纯数字编码」的候选态（上面那条规则，
-  --   数字是常用语的编码），此时 ← 只能在「1」这个输入框内部移动，
-  --   移到最左（caret_pos == 0）之后 librime 的 Rewind 只会把它弹回末尾，
-  --   光标永远出不了输入框 —— 看起来就是「移不出去」。
-  -- 修法：已经顶到最左再按 ← 时，把这串数字**原样上屏**（不是提交常用语），
-  --   清空输入，然后 return 2 把 ← 交给应用 → 文档里的光标继续左移，
-  --   下一次 ← 就能进到「测试」中间了。
-  if cur ~= "" and cur:match("^%d+$") and repr == "Left" then
-    local ok_cp, cp = pcall(function() return ctx.caret_pos end)
-    if ok_cp and cp == 0 then
-      local ok_esc = pcall(function()
-        env.engine:commit_text(cur)
-        ctx:clear()
-      end)
-      if ok_esc then
-        core.debug_log("[vmenu] 数字编码光标逃逸 <" .. cur .. ">")
-        return 2
-      end
+  local digits = cur:match("^vn(%d*)$")
+  if digits then
+    local digit = repr:match("^(%d)$") or repr:match("^KP_(%d)$")
+    if digit then
+      if #digits < 64 then ctx:push_input(digit) end
+      return 1
     end
+    if repr == "Return" or repr == "KP_Enter" then
+      local hit = core.fav_exact(digits)
+      if hit then env.engine:commit_text(hit.word) end
+      ctx:clear()
+      return 1
+    end
+    if repr == "Escape" then ctx:clear(); return 1 end
+    if is_back_key(repr) then
+      if digits == "" then ctx:clear() else replace_input(ctx, "vn" .. digits:sub(1, -2)) end
+      return 1
+    end
+    return 1
   end
 
   -- ===== v 功能里「退格 = 整条输入全部丢掉」=====
@@ -401,110 +273,6 @@ local function handle(key, env)
     end
     core.debug_log("[vmenu] 回车取消（不提交内部编码） <" .. cur .. ">")
     return 1
-  end
-
-  -- ===== [第二十六轮] 数字常用语编码：**可且仅可用回车输入** =====
-  -- 用户诉求（原话）：「并且可且仅可用回车输入」。
-  -- 背景：打满 3 位后候选栏里有一条「常用语」预览（menu_filter 那个 vfav 候选），
-  --   而 librime 的选字键 / 标点 / 空格都会去提交「当前选中的候选」，
-  --   于是除了回车之外，还有一串键能把它打出去 —— 必须在这里一一堵死。
-  -- 字母编码不走这条（用户明确「只改数字，字母保持原样」），所以全程 `^%d+$` 限定。
-  -- 逐键说明：
-  --   ① 数字键：能延伸编码的已在上面 digit 分支并入输入框；延伸不了的会落到
-  --      selector 去「选字」—— 数字编码态下候选栏第一位就是那条常用语预览，
-  --      于是按 3 会把常用语打出去。这里拦下：先把已输入的数字原样上屏、再把这个
-  --      数字当作普通输入接在后面（13 + 5 → `135`），符合「数字要能正常连打」。
-  --   ② 空格：原来已有拦截，但它回落到 selector 的那条路径仍然会提交候选；
-  --      这里统一改成「纯数字编码态一律吞掉空格」，只剩回车能上屏整条常用语。
-  --   ③ 标点（PUNCT_KEYS）：上面的分支已经把 `, . :` 等做成了「数字+标点」一起上屏，
-  --      走到这里说明是别的情况，同样不允许它去提交候选。
-  -- 注意：这一整段必须在**竖线以下**的翻页 / 方格分支之前，否则 `-` `=` `+` 会被
-  --   当翻页键先吃掉（第二十轮的老坑），也与上面 digit 分支的优先级保持一致。
-  if cur ~= "" and cur:match("^%d+$") and not core.mode_of(cur) then
-    -- ① 数字键：不是编码前缀时，把数字接在已输入内容后面（绝不选候选）
-    if repr:match("^%d$") then
-      local ok_c = pcall(function()
-        env.engine:commit_text(cur .. repr)
-        ctx:clear()
-      end)
-      if ok_c then
-        core.debug_log("[vmenu] 数字编码后再按数字：原样上屏 <" .. cur .. repr .. ">")
-        return 1
-      end
-    end
-    -- ② 空格：吞掉，不提交常用语预览
-    if repr == "space" then
-      core.debug_log("[vmenu] 数字编码态吞掉空格（只认回车） <" .. cur .. ">")
-      return 1
-    end
-    -- ③ 其余标点：数字先原样上屏，按键再交回原方案（标点照常插入）
-    if PUNCT_KEYS[repr] then
-      local ok_c = pcall(function()
-        env.engine:commit_text(cur)
-        ctx:clear()
-      end)
-      if ok_c then
-        core.debug_log("[vmenu] 数字编码态标点：先上屏数字 <" .. cur .. ">")
-        return 2
-      end
-    end
-  end
-
-  -- [第二十二轮] 收藏编码「打完 + 回车」= 直接调用收藏内容。
-  -- 纯数字编码（如 131）本来靠「整屏只有一个候选时回车上屏」这个巧合生效，
-  -- 这里显式接管：数字编码、字母编码一律支持，行为统一，也不再依赖巧合。
-  -- 只有输入和某条编码完全一致时才接管，其余回车行为原样放行。
-  --
-  -- ★ 第二十二轮修正：只有**纯数字编码**才用 Enter 上屏常用语。
-  --   用户诉求（原话）：「如果是字母如 wsl 就在第2个候选词栏目显示，
-  --   并且只有在按下2才输入候选词 其他的如enter都没用」。
-  --   字母编码的常用语（如 wsl）靠数字键 2 选，Enter 不管它。
-  if repr == "Return" and cur ~= "" and not core.mode_of(cur) then
-    local is_digit_code = cur:match("^%d+$") ~= nil
-    local ok_hit, hit = pcall(core.fav_exact, cur)
-    if ok_hit and hit then
-      if is_digit_code then
-        -- [第二十二轮] 纯数字编码：Enter 上屏常用语（用户要求「只有enter才输入候选词」）。
-        local ok_commit = pcall(function()
-          env.engine:commit_text(hit.word)
-          ctx:clear()
-        end)
-        if ok_commit then return 1 end
-      else
-        -- [第二十二轮] 字母编码：Enter 不提交常用语（用户要求「enter都没用」）。
-        -- 吞掉 Enter，不让 rime 把常用语当成选中候选提交。
-        return 1
-      end
-    end
-
-    -- ★ [第二十七轮修复] 数字**没打满**时按回车 = 换行，不是「提交候选」。
-    --
-    --   用户报障（原话）：「再输入数字的时候如果这个数字正好是常用字里的数字的话
-    --   它会按下回车它会不直接显示…必须要按两次回车它才能正常进入回车的功能」。
-    --
-    --   为什么会这样：数字编码 `131` 存在，于是按 `1` 就被上面那段
-    --   `digit_prefix` 并进了 composition（输入框非空）。此时按回车：
-    --     · 上面的 `fav_exact("1")` **不命中**（`1` 不是完整编码，是前缀）；
-    --     · 于是这条 Return 落到 librime 的 `express_editor`，
-    --       它把 Return 绑到 `Editor::CommitRawInput` → 把输入框里的 `1`
-    --       **原样上屏**，而不是插入换行。
-    --   用户看到的就是「第一次回车没换行（只把 1 打出去了），要按两次」。
-    --   （同理 `13`：第一次回车打出 `13`，第二次才换行。）
-    --
-    --   修法：既然已经确定「不是完整编码」，回车就不该有任何「提交」语义 ——
-    --   把已输入的数字原样上屏、清空 composition，然后把回车**放行**给应用
-    --   （`return 2`）。应用收到的是「光标处插入 1 + 换行」，正是用户要的。
-    --   注意必须 `return 2` 而不是 `return 1`：return 1 只是吞掉按键，换行就丢了。
-    if is_digit_code then
-      local ok_pre = pcall(function()
-        env.engine:commit_text(cur)
-        ctx:clear()
-      end)
-      if ok_pre then
-        core.debug_log("[vmenu] 数字未打满，回车=上屏数字并换行 <" .. cur .. ">")
-        return 2   -- 数字落盘 + 回车交给应用换行
-      end
-    end
   end
 
   -- 候选窗口展开/收起 + 加减号翻页。
@@ -618,33 +386,6 @@ local function handle(key, env)
       if ok_grid and handled then return 1 end
     end
   end
-
-  if repr == "Return" and cur ~= "" and not core.mode_of(cur) then
-    local ok_hit, hit = pcall(core.fav_exact, cur)
-    if ok_hit and hit then
-      local ok_commit = pcall(function()
-        env.engine:commit_text(hit.word)
-        ctx:clear()
-      end)
-      if ok_commit then return 1 end
-    end
-    -- 同上（见上面第一处 Return 的详细注释）：数字没打满时回车 = 上屏数字 + 换行，
-    -- 不能让 librime 的 CommitRawInput 把回车吃掉（否则要按两次回车才换行）。
-    if cur:match("^%d+$") then
-      local ok_pre = pcall(function()
-        env.engine:commit_text(cur)
-        ctx:clear()
-      end)
-      if ok_pre then return 2 end
-    end
-  end
-
-  -- 注意：v 菜单里不拦截方向键；普通打字时上面的 grid_key 会接管方向键做网格导航
-  --   （默认单行 9 个，按 ↓ 展开成 4 行 × 9 列，见 src/lua/vmenu_core.lua 与 docs/ARCHITECTURE.md §3.6）
-
-  -- 纯数字收藏编码（如 131）：**已经挪到函数开头**（「纯数字常用语编码」那一段）。
-  -- 挪上去的原因：数字编码路径要排在翻页分支之前，否则 `-` 会被当成「上一页」吃掉
-  -- （第二十轮用户报的「13 之后按 - 插不进去」）。这里不再重复处理。
 
   -- ===== 主菜单 =====
   if cur == "" and repr == "v" then

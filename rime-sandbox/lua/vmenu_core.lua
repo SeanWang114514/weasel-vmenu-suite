@@ -565,6 +565,7 @@ end
 function M.mode_of(code)
   if type(code) ~= "string" or code == "" then return nil end
   if code == "v" then return "menu" end
+  if code:match("^vn%d*$") then return "numfav" end
   if code:sub(1, 5) == "vpick" then return "pick" end
   if code:sub(1, 5) == "vclip" then return "clip" end
   if code:sub(1, 4) == "vfav" then return "fav" end
@@ -584,7 +585,7 @@ end
 -- 每个模式下「必须保留」的候选类型；vact 为操作行，任何 v 模式下都保留
 function M.want_type(code)
   local m = M.mode_of(code)
-  if m == "menu" then return "vmenu" end
+  if m == "menu" or m == "numfav" then return "vmenu" end
   if m == "pick" then return "vsym" end
   if m == "clip" then return "vclip" end
   if m == "fav" then return "vfav" end
@@ -819,58 +820,22 @@ function M.fav_reads() return _fav_reads end
 --   现在 1 位 / 2 位一律不命中（短路必须在读缓存**之前**，
 --   这样纯数字前缀连收藏文件都不用碰，逐键零读盘）。
 --
--- ★ 这个 3 就是「编码最少几位才算数」的唯一出处：`fav_hit`（预览）、
---   `digit_prefix`（数字要不要并进输入框）都用它，两处**必须同口径** ——
---   只改一边会出现「不预览但被抢进输入框」这种半吊子状态（回车换行就是被它搞坏的，
---   见 digit_prefix 的注释）。
 M.FAV_MIN_KEY = 3
 
 function M.fav_hit(code)
-  if type(code) ~= "string" or code == "" then return nil end
+  if type(code) ~= "string" or #code < M.FAV_MIN_KEY or code:match("^%d+$") then return nil end
   local key = code:lower()
-  local is_digit = key:match("^%d+$") ~= nil
-  if #key < M.FAV_MIN_KEY then return nil end
-  local list = fav_cached()   -- 【卡顿修复】热路径走缓存，不再每个键读盘
+  local list = fav_cached()
   for i = 1, #list do
     local k = (list[i].key or ""):lower()
     local w = list[i].word or ""
-    if w ~= "" and (k == key or k:sub(1, #key) == key) then
-      -- 纯数字输入只认纯数字编码（`1` 预览 `131` 这类，不去蹭 wsl123 那种
-      -- 「字母+数字」编码）；字母编码照旧前缀命中，规则不变。
-      if not is_digit or k:match("^%d+$") then
-        return { word = w, key = list[i].key }
-      end
+    if w ~= "" and k:sub(1, #key) == key then
+      return { word = w, key = list[i].key }
     end
   end
-  return nil
 end
 
--- 纯数字收藏编码（如 131）在正常打字时有一个先天问题：
--- 中文模式下数字是「选字键」，根本进不了编码。所以由 menu_processor 在
--- 输入为空 / 全是数字时接管：只要「已输入的数字 + 刚按的数字」还是某条
--- 数字编码的开头，就把这个数字并进编码，而不是交给选字逻辑。
---
--- ★ 门槛**必须留 1 位**（不能像 fav_hit 那样要求打满 3 位）：
---   否则第 1 个 `1` 会走原生直接上屏成字面字符，后面就再也没有 composition
---   可以续接，编码 `131` 永远打不出来（实测：`digit_prefix("1")` 为假 →
---   menu_processor 走 `cur == ""` 的 `return 2` → `1` 进文档 → 输入框清空）。
---   所以「1、13 这种短数字要能当普通字符用」这件事**不能靠这里拦**，
---   得靠下面「回车」那条修（见 menu_processor 的 Return 分支）。
-function M.digit_prefix(s)
-  if type(s) ~= "string" or s == "" then return false end
-  if not s:match("^%d+$") then return false end
-  local list = fav_cached()   -- 【卡顿修复】同上：数字编码热路径也不读盘
-  for i = 1, #list do
-    local k = list[i].key or ""
-    if #s <= #k and k:match("^%d+$") and k:sub(1, #s) == s then return true end
-  end
-  return false
-end
-
--- 收藏编码「原样打完」才算精确命中：只有当输入和某条收藏编码完全相同
--- （不分大小写）时返回，用于「打完编码 + 回车 = 直接调用收藏内容」。
--- 与 fav_hit 的区别：fav_hit 是「前 3 位就算命中」（用于候选第 2 位预览），
--- fav_exact 要求整条编码一字不差，避免回车抢走正常的原始输入。
+-- Exact match for explicit numeric phrase entry.
 function M.fav_exact(code)
   if type(code) ~= "string" or code == "" then return nil end
   local key = code:lower()
