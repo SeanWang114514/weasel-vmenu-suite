@@ -51,6 +51,8 @@ local function check(code, preedit, history, expected, ascii, kind, span)
   yield = function(candidate) result[#result + 1] = candidate.text end
   predict.func({iter = function() return step end}, {engine = {context = context}})
   assert(#result == 2 and result[1] == expected and result[1] ~= result[2], code .. ' / ' .. preedit)
+  assert(candidates[1].quality == 10 and candidates[2].quality == 5,
+    'prediction rewrote candidate quality')
 end
 
 check('xian', 'xi an', left, promoted)
