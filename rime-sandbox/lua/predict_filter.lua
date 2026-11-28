@@ -121,8 +121,7 @@ local function get_context(ctx)
   -- 1) 当前组合里已锁定的汉字（preedit = 已锁定文本 + 未锁定的原始字母）
   local okp, pe = pcall(function() return ctx:get_preedit().text end)
   if okp and type(pe) == "string" and pe ~= "" then
-    local stem = pe:gsub("[a-z]+$", "")  -- 去掉尾部还没上屏的拼音
-    stem = stem:gsub("%s", "")
+    local stem = pe:gsub("[a-z%s']+$", "")  -- 去掉尾部尚未确认的所有音节与分隔符
     if stem ~= "" and not stem:match("^[%a]+$") then
       -- 只剩字母（例如格式化 preedit 的前缀音节）= 没有锁定部分，落到下面的历史；
       -- 有锁定文本则以其最后一个 CJK 字为上下文（标点结尾返回 nil，不当上下文）
@@ -155,10 +154,11 @@ end
 local function analyze(input, env, st)
   if data == nil then return nil end
   local ok, code = pcall(function() return env.engine.context.input end)
-  if not ok or type(code) ~= "string" or code:match("^[a-z]+$") == nil then
+  if not ok or type(code) ~= "string" or not code:match("^[a-z][a-z']*$")
+      or code:sub(-1) == "'" or code:find("''", 1, true) then
     return nil
   end
-  if is_vmenu(code) or code:match("^u[a-z]+$") then return nil end -- v 菜单 / 部件反查不掺和
+  if is_vmenu(code) or code:sub(1, 1) == "u" then return nil end -- v 菜单 / 部件反查不掺和
   local ok_a, ascii = pcall(function()
     return env.engine.context:get_option("ascii_mode")
   end)
