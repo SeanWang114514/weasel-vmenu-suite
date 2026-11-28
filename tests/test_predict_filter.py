@@ -4,7 +4,8 @@ from pathlib import Path
 import sys
 
 
-source = Path(__file__).resolve().parents[1] / 'rime-sandbox/lua/predict_filter.lua'
+source = (Path(sys.argv[2]) if len(sys.argv) > 2 else
+          Path(__file__).resolve().parents[1] / 'rime-sandbox/lua/predict_filter.lua')
 lua = c.CDLL(str(Path(sys.argv[1]).resolve()))
 
 
@@ -36,11 +37,15 @@ end
 predict.init({})
 io.open = open
 
-local function check(code, preedit, history, expected, ascii, kind)
+local function check(code, preedit, history, expected, ascii, kind, span)
   local context = {input = code, get_preedit = function() return {text = preedit} end,
     get_option = function() return ascii end,
     commit_history = {back = function() return {text = history, type = kind or 'phrase'} end}}
-  local candidates = {{text = first, quality = 10}, {text = promoted, quality = 5}}
+  span = span or {0, #code, 0, #code}
+  local candidates = {
+    {text = first, quality = 10, start = span[1], _end = span[2]},
+    {text = promoted, quality = 5, start = span[3], _end = span[4]},
+  }
   local pos, result = 0, {}
   local function step() pos = pos + 1; return candidates[pos] end
   yield = function(candidate) result[#result + 1] = candidate.text end
@@ -49,6 +54,9 @@ local function check(code, preedit, history, expected, ascii, kind)
 end
 
 check('xian', 'xi an', left, promoted)
+check('xian', 'xi an', left, first, false, nil, {0, 4, 0, 2})
+check('xian', 'xi an', left, first, false, nil, {0, 4, 2, 4})
+check('xian', 'xi an', left, promoted, false, nil, {2, 4, 2, 4})
 check("xi'an", "xi ' an", left, promoted)
 check("xi'an", left .. " xi ' an", unrelated, promoted)
 check('xian', left .. ' xi an', unrelated, promoted)
@@ -66,4 +74,4 @@ check("xi'an", "xi'an", left, first, false, 'raw')
     assert call(state, 0, 0, 0, 0, None) == 0, error(state, -1, None)
 finally:
     bind('lua_close', None, c.c_void_p)(state)
-print('PASS: 10 prediction cases')
+print('PASS: 13 prediction cases')

@@ -177,10 +177,16 @@ local function analyze(input, env, st)
   end
   if st.n == 0 then return { promote = false } end
 
-  -- 打分：候选首字在二元表里的条件概率
+  -- 联想只在与原首选覆盖相同拼音区间的候选之间重排。
+  local first = st.buf[1]
+  local start, finish = first.start, first._end
+  if type(start) ~= "number" or type(finish) ~= "number" or finish <= start then
+    return { promote = false }
+  end
   local strong = {}
   for i = 1, st.n do
-    local t = st.buf[i].text
+    local cand = st.buf[i]
+    local t = cand.start == start and cand._end == finish and cand.text
     local cnt = nil
     if type(t) == "string" and t ~= "" then
       local fc = t:match("^" .. utf8.charpattern)
