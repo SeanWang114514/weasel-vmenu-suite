@@ -33,8 +33,9 @@ patch:
     - reverse_lookup_filter@radical_reverse_lookup
     - lua_filter@*autocap_filter
     - lua_filter@*v_filter
+    - lua_filter@*phrase_first
+    - lua_filter@*predict_filter
     - lua_filter@*pin_cand_filter
-    - lua_filter@*long_word_filter
     - lua_filter@*reduce_english_filter
     - simplifier@emoji
     - simplifier@traditionalize
@@ -44,5 +45,4 @@ patch:
   # 腾讯/微信词库增强：仅调整词库权重与候选排序，保留 u 反查/笔画及 Lua 基础组件。
   translator/initial_quality: 1.25
   menu/page_size: 9
-  long_word_filter/count: 3
-  long_word_filter/idx: 3
+  phrase_first/limit: 96
