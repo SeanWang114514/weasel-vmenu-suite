@@ -955,11 +955,11 @@ impl Page for DictPage {
         self.redraw();
     }
 
-    fn on_lbutton_down(&mut self, x: i32, y: i32, _ctx: &mut Ctx) {
+    fn on_lbutton_down(&mut self, x: i32, y: i32, _ctx: &mut Ctx) -> bool {
         if let Some(id) = self.btn_at(x, y) {
             self.down = id;
             self.redraw();
-            return;
+            return true;
         }
         if self.lv.row_at(x, y, self.dpi).is_some() {
             if let Some(row) = self.lv.click(x, y, self.dpi) {
@@ -967,7 +967,9 @@ impl Page for DictPage {
                 self.sync_sel();
                 self.redraw();
             }
+            return true;
         }
+        ui::hit(self.lv.area, x, y)
     }
 
     fn on_lbutton_up(&mut self, x: i32, y: i32, ctx: &mut Ctx) {

@@ -330,14 +330,14 @@ impl Page for AntiMissPage {
         }
     }
 
-    fn on_lbutton_down(&mut self, x: i32, y: i32, ctx: &mut Ctx) {
+    fn on_lbutton_down(&mut self, x: i32, y: i32, ctx: &mut Ctx) -> bool {
         let g = self.geo();
         if ui::hit(rect(g[1].left, g[1].top, g[1].left + self.sc(260), g[1].top + self.sc(20)), x, y) {
             self.en = !self.en;
             self.down = ID_CHK;
             ctx.set_status("已切换「启用防误触」，点「保存」后生效", true);
             self.inv();
-            return;
+            return true;
         }
         if ui::hit(g[6], x, y) {
             self.down = ID_RESET;
@@ -345,20 +345,21 @@ impl Page for AntiMissPage {
             self.iv = data::MI_DEFAULT;
             ctx.set_status(format!("已恢复推荐：启用 · {} ms（点保存生效）", data::MI_DEFAULT), true);
             self.inv();
-            return;
+            return true;
         }
         if ui::hit(g[7], x, y) {
             self.down = ID_SAVE;
             self.save(ctx);
-            return;
+            return true;
         }
         let tr = self.track();
         if ui::hit(rect(tr.left, tr.top, tr.right, tr.bottom), x, y) {
             self.down = ID_TRK;
             self.dragging = true;
             self.set_from_x(x);
-            return;
+            return true;
         }
+        false
     }
 
     fn on_lbutton_up(&mut self, _x: i32, _y: i32, _ctx: &mut Ctx) {

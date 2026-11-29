@@ -815,10 +815,36 @@ fn kill_pid(pid: u32) {
     }
 }
 
+/// 找悬浮球程序：先看 rime 用户目录，再找本程序所在目录（及上一级）。
+/// 常驻实例是 `VMenuSettings.exe --rime %APPDATA%\Rime` 启动的，程序本体却在
+/// 安装目录（如 D:\rime-sandbox），只查 rime 目录必然找不到。
+fn find_overlay(rime: &Path) -> Option<(PathBuf, bool)> {
+    let mut dirs: Vec<PathBuf> = vec![rime.to_path_buf()];
+    if let Ok(me) = std::env::current_exe() {
+        if let Some(p) = me.parent() {
+            dirs.push(p.to_path_buf());
+            if let Some(up) = p.parent() {
+                dirs.push(up.to_path_buf());
+            }
+        }
+    }
+    for d in dirs {
+        let exe = d.join("VoiceOverlay.exe");
+        if exe.is_file() {
+            return Some((exe, true));
+        }
+        let py = d.join("voice-overlay.py");
+        if py.is_file() {
+            return Some((py, false));
+        }
+    }
+    None
+}
 fn spawn_overlay(rime: &Path) -> Result<(), String> {
     use std::process::Command;
-    let exe = rime.join("VoiceOverlay.exe");
-    let py = rime.join("voice-overlay.py");
+    let (prog, is_exe) = find_overlay(rime)
+        .ok_or_else(|| "没找到悬浮球程序（VoiceOverlay.exe / voice-overlay.py）".to_string())?;
+    let dir = prog.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| rime.to_path_buf());
     let quiet = |c: &mut Command| {
         #[cfg(windows)]
         {
@@ -827,24 +853,18 @@ fn spawn_overlay(rime: &Path) -> Result<(), String> {
         }
         let _ = c;
     };
-    if exe.is_file() {
-        let mut c = Command::new(&exe);
-        c.current_dir(rime);
-        quiet(&mut c);
-        c.spawn()
-            .map_err(|e| format!("拉起 VoiceOverlay.exe 失败：{}", e))?;
-        return Ok(());
-    }
-    if py.is_file() {
+    let mut c = if is_exe {
+        Command::new(&prog)
+    } else {
         let mut c = Command::new("pythonw.exe");
-        c.arg(&py);
-        c.current_dir(rime);
-        quiet(&mut c);
-        c.spawn()
-            .map_err(|e| format!("拉起 pythonw.exe 失败：{}", e))?;
-        return Ok(());
-    }
-    Err("没找到悬浮球程序（VoiceOverlay.exe / voice-overlay.py）".into())
+        c.arg(&prog);
+        c
+    };
+    c.current_dir(&dir);
+    quiet(&mut c);
+    c.spawn()
+        .map_err(|e| format!("拉起 {} 失败：{}", prog.display(), e))?;
+    Ok(())
 }
 
 /// 供 CLI 使用：--restart-overlay 的重启流程。返回进程退出码（0=成功）。
@@ -899,8 +919,13 @@ fn restart_overlay(rime: &Path) -> Result<(), String> {
         return Err(m);
     }
 
-    // 2) 记录日志偏移，用于判定本次是否真的起了新实例
-    let log = rime.join("voice-overlay.log");
+    // 2) 记录日志偏移，用于判定本次是否真的起了新实例。
+    //    日志写在悬浮球程序自己的目录（它以后台进程的 cwd 运行），不是 rime 用户目录；
+    //    程序在沙箱目录而 rime 在 %APPDATA% 时，查 rime 目录永远等不到 "overlay started"。
+    let odir = find_overlay(rime)
+        .and_then(|(p, _)| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| rime.to_path_buf());
+    let log = odir.join("voice-overlay.log");
     let offset = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
 
     // 3) 启动
@@ -930,8 +955,13 @@ fn restart_overlay(rime: &Path) -> Result<(), String> {
 /// 只负责「启动」，返回子进程句柄以便判定 HasExited（C# Process.Start 的等价物）。
 fn spawn_overlay_child(rime: &Path) -> Result<std::process::Child, String> {
     use std::process::Command;
-    let exe = rime.join("VoiceOverlay.exe");
-    let py = rime.join("voice-overlay.py");
+    let (prog, is_exe) = find_overlay(rime).ok_or_else(|| {
+        format!(
+            "在 {} 中找不到 VoiceOverlay.exe / voice-overlay.py。",
+            rime.display()
+        )
+    })?;
+    let dir = prog.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| rime.to_path_buf());
     let quiet = |c: &mut Command| {
         #[cfg(windows)]
         {
@@ -940,36 +970,29 @@ fn spawn_overlay_child(rime: &Path) -> Result<std::process::Child, String> {
         }
         let _ = c;
     };
-    if exe.is_file() {
-        let mut c = Command::new(&exe);
-        c.current_dir(rime);
+    if is_exe {
+        let mut c = Command::new(&prog);
+        c.current_dir(&dir);
         quiet(&mut c);
         return c
             .spawn()
-            .map_err(|e| format!("拉起 VoiceOverlay.exe 失败：{}", e));
+            .map_err(|e| format!("拉起 {} 失败：{}", prog.display(), e));
     }
-    if py.is_file() {
-        // 在 PATH 里找 pythonw.exe（对齐 C#：逐个目录找，避免 python.exe 弹控制台）
-        let pythonw = std::env::var("PATH")
-            .unwrap_or_default()
-            .split(';')
-            .map(|d| d.trim().trim_matches('"'))
-            .filter(|d| !d.is_empty())
-            .map(|d| Path::new(d).join("pythonw.exe"))
-            .find(|p| p.is_file());
-        let pw = pythonw.ok_or_else(|| "没找到 VoiceOverlay.exe，也没装 pythonw.exe。".to_string())?;
-        let mut c = Command::new(&pw);
-        c.arg(&py);
-        c.current_dir(rime);
-        quiet(&mut c);
-        return c
-            .spawn()
-            .map_err(|e| format!("拉起 pythonw.exe 失败：{}", e));
-    }
-    Err(format!(
-        "在 {} 中找不到 VoiceOverlay.exe / voice-overlay.py。",
-        rime.display()
-    ))
+    // 在 PATH 里找 pythonw.exe（对齐 C#：逐个目录找，避免 python.exe 弹控制台）
+    let pythonw = std::env::var("PATH")
+        .unwrap_or_default()
+        .split(';')
+        .map(|d| d.trim().trim_matches('"'))
+        .filter(|d| !d.is_empty())
+        .map(|d| Path::new(d).join("pythonw.exe"))
+        .find(|p| p.is_file());
+    let pw = pythonw.ok_or_else(|| "没找到 VoiceOverlay.exe，也没装 pythonw.exe。".to_string())?;
+    let mut c = Command::new(&pw);
+    c.arg(&prog);
+    c.current_dir(&dir);
+    quiet(&mut c);
+    c.spawn()
+        .map_err(|e| format!("拉起 pythonw.exe 失败：{}", e))
 }
 
 /// 判断日志在 offset 之后是否出现了 "overlay started"（对齐 C# HasNewStartup）。
@@ -2653,7 +2676,7 @@ impl Page for VoicePage {
         self.layout(self.vp);
     }
 
-    fn on_lbutton_down(&mut self, x: i32, y: i32, ctx: &mut Ctx) {
+    fn on_lbutton_down(&mut self, x: i32, y: i32, ctx: &mut Ctx) -> bool {
         let foc = unsafe { GetFocus() };
         if foc == self.ed_base || foc == self.ed_key || foc == self.ed_model || foc == self.ed_pace {
             unsafe {
@@ -2664,14 +2687,14 @@ impl Page for VoicePage {
             if let Some(i) = self.popup_item_at(x, y) {
                 self.pick_item(i, ctx);
                 self.redraw();
-                return;
+                return true;
             }
             let cr = ui::ofs(self.combo_rect(self.open), self.vp, self.scroll);
             if !ui::hit(cr, x, y) {
                 self.open = 0;
                 self.redraw();
             }
-            return;
+            return true;
         }
         let (cx, cy) = self.to_content(x, y);
         for (r, which) in [
@@ -2725,7 +2748,7 @@ impl Page for VoicePage {
                     }
                 }
                 self.redraw();
-                return;
+                return true;
             }
         }
         for (r, which) in [
@@ -2737,14 +2760,14 @@ impl Page for VoicePage {
             if ui::hit(r, cx, cy) {
                 if which != 1 && self.v.asr_backend != "cloud" {
                     ctx.set_status("本地模式下云端参数不可用，先把「识别方式」切到云端", false);
-                    return;
+                    return true;
                 }
                 if which == 5 {
-                    return;
+                    return true;
                 }
                 self.open_combo(which);
                 self.redraw();
-                return;
+                return true;
             }
         }
         let caret = mrect(
@@ -2760,23 +2783,23 @@ impl Page for VoicePage {
                 ctx.set_status("还没有模型列表，先点「↻ 获取模型列表」", false);
             }
             self.redraw();
-            return;
+            return true;
         }
         if ui::hit(self.g.trk_cpu, cx, cy) {
             if self.gpu_on() {
                 ctx.set_status("当前用 GPU，线程数不生效（滑块已置灰）", false);
-                return;
+                return true;
             }
             self.drag = 1;
             self.set_cpu_from_x(cx, ctx);
             self.redraw();
-            return;
+            return true;
         }
         if ui::hit(self.g.trk_pace, cx, cy) {
             self.drag = 2;
             self.set_pace_from_x(cx, ctx);
             self.redraw();
-            return;
+            return true;
         }
         for id in [
             BID_PACE_RESET,
@@ -2790,9 +2813,10 @@ impl Page for VoicePage {
             if self.btn_hit(id, x, y) {
                 self.down = id;
                 self.redraw();
-                return;
+                return true;
             }
         }
+        false
     }
 
     fn on_lbutton_up(&mut self, x: i32, y: i32, ctx: &mut Ctx) {

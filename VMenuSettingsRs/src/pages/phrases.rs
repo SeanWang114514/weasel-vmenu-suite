@@ -341,17 +341,19 @@ impl Page for PhrasesPage {
         self.invalidate();
     }
 
-    fn on_lbutton_down(&mut self, x: i32, y: i32, _ctx: &mut Ctx) {
+    fn on_lbutton_down(&mut self, x: i32, y: i32, _ctx: &mut Ctx) -> bool {
         for (i, b) in self.btns.iter().enumerate() {
             if b.hit(x, y) {
                 self.down = i as i32;
                 self.invalidate();
-                return;
+                return true;
             }
         }
         if self.list.click(x, y, self.dpi).is_some() {
             self.invalidate();
+            return true;
         }
+        ui::hit(self.list.area, x, y)
     }
 
     fn on_lbutton_up(&mut self, x: i32, y: i32, ctx: &mut Ctx) {

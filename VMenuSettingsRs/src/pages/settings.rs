@@ -822,7 +822,7 @@ impl Page for SettingsPage {
         }
     }
 
-    fn on_lbutton_down(&mut self, x: i32, y: i32, ctx: &mut Ctx) {
+    fn on_lbutton_down(&mut self, x: i32, y: i32, ctx: &mut Ctx) -> bool {
         let g = self.geo();
         // 弹层优先
         if let Some((r, items)) = self.popup(&g) {
@@ -832,10 +832,10 @@ impl Page for SettingsPage {
                     let ir = rect(r.left, r.top + self.sc(3) + ih * i as i32, r.right, r.top + self.sc(3) + ih * (i as i32 + 1));
                     if ui::hit(ir, x, y) {
                         self.pick(i, ctx);
-                        return;
+                        return true;
                     }
                 }
-                return;
+                return true;
             }
             self.open = 0;
             self.inv();
@@ -853,7 +853,9 @@ impl Page for SettingsPage {
         }
         if id != 0 {
             self.inv();
+            return true;
         }
+        false
     }
 
     fn on_lbutton_up(&mut self, _x: i32, _y: i32, _ctx: &mut Ctx) {

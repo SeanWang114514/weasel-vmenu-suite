@@ -287,8 +287,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_LBUTTONDOWN => {
             let x = (lp.0 & 0xffff) as i16 as i32;
             let y = ((lp.0 >> 16) & 0xffff) as i16 as i32;
-            if !on_click(x, y) && in_viewport(x, y) {
-                page_event(|p, ctx| p.on_lbutton_down(x, y, ctx));
+            let mut handled = on_click(x, y);
+            if !handled && in_viewport(x, y) {
+                handled = page_event(|p, ctx| p.on_lbutton_down(x, y, ctx));
+            }
+            if !handled {
+                // 点在空白处：收起设置窗口（用户要求：单击空白即关闭）。
+                // 只能隐藏不能 DestroyWindow —— 窗口是启动时创建的唯一实例，
+                // 销毁后下次按 v1 就没窗口可显示了。
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
             }
             LRESULT(0)
         }
@@ -349,6 +358,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if tab != usize::MAX {
                         app().switch_tab(tab);
                     }
+                    // 每次按下 v1 弹出都回到屏幕最上方
+                    place_top(hwnd);
                     unsafe {
                         let _ = ShowWindow(hwnd, SW_SHOW);
                         let _ = SetForegroundWindow(hwnd);
@@ -437,6 +448,31 @@ fn measure_tab(t: &str, a: &App) -> i32 {
         let w = d.text_width(t, a.fonts.tab);
         ReleaseDC(Some(a.hwnd), hdc);
         w + scale(34, a.dpi)
+    }
+}
+
+/// 把设置窗口摆到当前显示器工作区的最上方（水平居中，不改尺寸）。
+fn place_top(hwnd: HWND) {
+    unsafe {
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let _ = GetMonitorInfoW(mon, &mut mi);
+        if mi.rcWork.right <= mi.rcWork.left {
+            return;
+        }
+        let mut wr = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut wr);
+        let w = wr.right - wr.left;
+        let h = wr.bottom - wr.top;
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let rc = mi.rcWork;
+        let x = rc.left + ((rc.right - rc.left) - w) / 2;
+        let _ = SetWindowPos(hwnd, None, x, rc.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
     }
 }
 
@@ -721,6 +757,7 @@ fn main() {
         .unwrap();
         let a = app();
         a.hwnd = hwnd;
+        place_top(hwnd);
         // 初始可见性：常驻进程默认隐藏（与 C# 版一致：开机自启不弹窗）
         a.pages[a.cur].set_visible(true);
         if show_now {

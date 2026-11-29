@@ -439,12 +439,12 @@ impl Page for ClipboardPage {
         }
     }
 
-    fn on_lbutton_down(&mut self, x: i32, y: i32, _ctx: &mut Ctx) {
+    fn on_lbutton_down(&mut self, x: i32, y: i32, _ctx: &mut Ctx) -> bool {
         let hit_id = self.btns.iter().find(|b| b.hit(x, y)).map(|b| b.id);
         if let Some(id) = hit_id {
             self.pressed = id;
             self.inv();
-            return;
+            return true;
         }
         if ui::hit(self.list.area, x, y) {
             match self.list.row_at(x, y, self.dpi) {
@@ -468,7 +468,9 @@ impl Page for ClipboardPage {
                     }
                 }
             }
+            return true;
         }
+        false
     }
 
     fn on_lbutton_up(&mut self, x: i32, y: i32, ctx: &mut Ctx) {

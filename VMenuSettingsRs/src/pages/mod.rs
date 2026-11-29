@@ -73,7 +73,11 @@ pub trait Page {
     fn on_timer(&mut self, _ctx: &mut Ctx) -> bool {
         false
     }
-    fn on_lbutton_down(&mut self, _x: i32, _y: i32, _ctx: &mut Ctx) {}
+    /// 返回 true 表示本页接住了这次点击（点在控件/列表/文本区上）；
+    /// 返回 false 表示点在空白处，框架据此关闭设置窗口。
+    fn on_lbutton_down(&mut self, _x: i32, _y: i32, _ctx: &mut Ctx) -> bool {
+        false
+    }
     fn on_lbutton_up(&mut self, _x: i32, _y: i32, _ctx: &mut Ctx) {}
     fn on_dbl_click(&mut self, _x: i32, _y: i32, _ctx: &mut Ctx) {}
     fn on_mouse_move(&mut self, _x: i32, _y: i32, _ctx: &mut Ctx) {}
