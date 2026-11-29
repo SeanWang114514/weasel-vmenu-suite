@@ -5,6 +5,10 @@
 
 ## 未发布
 
+- 新增 `lua/symbol_gate.lua`：特殊符号、颜文字、表情包（emoji）候选一律降权 —— 滤镜挂在链末（`simplifier@emoji` 之后才看得到 emoji），窗口内稳定划分后把符号类候选整体压到末尾；条目仍可翻页选中，v 符号面板、英文候选、常用语、置顶词不受影响。
+- 修复「重启电脑后语音悬浮球与设置入口消失」：安装脚本与新增的 `自启-注册.ps1` / `修复开机自启.bat` 会同时登记 `RimeVMenuWatcher`（VMenu.exe start）与 `RimeVoiceOverlay`（VMenuSettings.exe --restart-overlay）两条开机自启项。
+- 词组优先不再把颜文字提到首位：`cn_dicts/kaomoji` 里带汉字前缀的颜文字（如「无敌幻影脚！ヽ(ヽ …」）以前会被当成中文词组排到第一，现在归入符号桶统一后置。
+
 - 新增 `Ctrl+Shift+1`（含 `Ctrl+Shift+!` 别名）在 melt_eng / rime_ice 两种方案之间切换，`Ctrl+Shift+5`（含 `Ctrl+Shift+%`）切换全半角，补齐上游「数字系列模式键」1~5；四条绑定放在 `default.custom.yaml` 的全局预设里，因此英文方案 melt_eng 里也能切回来。
 - 仓库自带配置与真机同步：`rime-sandbox/rime_ice.custom.yaml` 补回 `smart_punct`、`en_gate`、`smart_punct_filter`、`menu/page_size: 45`、`melt_eng/enable_completion: false`、`pin_cand_filter` 固定词、`radical_lookup` 与 `speller/algebra/+`（撇号）等真机在用配置。
 - 全拼方案新增 `Ctrl+Shift+2`（含 `Ctrl+Shift+@` 别名）切换中英文；`Shift+Space` 全半角与既有 `Ctrl+Shift+3/4` 不受影响。

@@ -96,6 +96,35 @@ local function is_bad_symbol_candidate(cand)
   return false
 end
 
+-- 颜文字 / 符号串（kaomoji、ε ͜゜、ヽ(ヽ `д′)... 等）
+-- 用户诉求（第三十轮，原话）：「大幅减小如图的符号的权重」——截图里
+-- 「无敌幻影脚！ヽ(ヽ `д′)ヽ`д′)┌┛┌┛★)`з゜)y」压在一堆正常字词前面。
+-- 这些词条来自 cn_dicts/kaomoji.dict.yaml（code 极短、权重 0），却被
+-- 「词组优先」当成中文词组提到最前。这里把它们判定为「符号串」：
+-- 不进 head 参与分层，而是统一收进 sym，最后才输出 —— 仍然可用、仍能被
+-- 选中，但排在所有正常候选之后（相当于权重大幅降低）。
+local function is_symbolish(cand)
+  local text = cand.text
+  if type(text) ~= "string" or text == "" then return false end
+  local len = utf8.len(text)
+  if not len then return true end
+  local weird = 0
+  for p in utf8.codes(text) do
+    local cp = utf8.codepoint(text, p)
+    local normal =
+      cp < 0x7F                                -- ASCII 字母/数字/标点
+      or (cp >= 0x4E00 and cp <= 0x9FFF)       -- CJK 基本区
+      or (cp >= 0x3400 and cp <= 0x4DBF)       -- CJK 扩展 A
+      or (cp >= 0x3000 and cp <= 0x303F)       -- CJK 标点（，。！？「」等）
+      or (cp >= 0xFF01 and cp <= 0xFF5E)       -- 全角 ASCII 变体
+      or cp == 0x00B7 or cp == 0x2014 or cp == 0x2026  -- · — …
+    if not normal then weird = weird + 1 end
+  end
+  if weird == 0 then return false end
+  if len <= 2 then return true end
+  return weird >= 2 or weird * 100 / len >= 20
+end
+
 local function is_full_raw_chinese(cand, raw)
   if is_completion(cand) or not has_cjk(cand.text) then return false end
   if cand.start ~= 0 or cand._end ~= #raw then return false end
@@ -147,13 +176,18 @@ function M.func(input, env)
     return cand
   end
   local head = {}
+  local sym = {}
   local scanned = 0
-  while #head < limit and scanned < limit * 2 do
+  while (#head + #sym) < limit and scanned < limit * 2 do
     local cand = next_cand()
     if cand == nil then break end
     scanned = scanned + 1
     if not is_completion(cand) and not is_bad_symbol_candidate(cand) then
-      head[#head + 1] = cand
+      if is_symbolish(cand) then
+        sym[#sym + 1] = cand
+      else
+        head[#head + 1] = cand
+      end
     end
   end
 
@@ -192,6 +226,7 @@ function M.func(input, env)
         yield(cand)
       end
     end
+    for i = 1, #sym do yield(sym[i]) end
     return
   end
   -- 有完整中文候选时只改变优先级，不丢掉精确英文候选；把它放回普通候选流，
@@ -224,13 +259,15 @@ function M.func(input, env)
         yield(cand)
       end
     end
+    for i = 1, #sym do yield(sym[i]) end
     return
   end
 
   -- 诊断：确实发生了「词组被提到单字前面」才记一条（避免每键都写日志）
-  if (#phrase > 0 and not is_phrase(head[1])) or #full_match > 0 then
-    core.debug_log(("[vmenu] 候选分层：窗口 %d、完整匹配 %d 个、其它词组 %d 个、单字 %d 个，原首位 <%s>"):format(
-      #head, #full_match, #phrase, #single, tostring(head[1].text)))
+  if (#phrase > 0 and head[1] and not is_phrase(head[1])) or #full_match > 0 then
+    core.debug_log(("[vmenu] 候选分层：窗口 %d、完整匹配 %d 个、其它词组 %d 个、单字 %d 个、符号 %d 个，原首位 <%s>"):format(
+      #head, #full_match, #phrase, #single, #sym,
+      tostring(head[1] and head[1].text or "")))
   end
 
   for i = 1, #head do
@@ -246,6 +283,8 @@ function M.func(input, env)
       yield(cand)
     end
   end
+  -- 符号 / 颜文字统一压到最后：可用，但排在所有正常候选之后
+  for i = 1, #sym do yield(sym[i]) end
 end
 
 return M

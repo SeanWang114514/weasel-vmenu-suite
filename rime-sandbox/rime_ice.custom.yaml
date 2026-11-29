@@ -52,6 +52,7 @@ patch:
     - simplifier@traditionalize
     - lua_filter@*search@radical_pinyin
     - uniquifier
+    - lua_filter@*symbol_gate                # 特殊符号/颜文字/表情包降权（必须排在 emoji 之后）
     - lua_filter@*menu_filter
 
   # 4) 引擎候选页容量：v5 符号面板需要 45 个槽位（9 个大栏槽位 + 36 个符号槽位）。

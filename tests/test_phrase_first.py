@@ -101,6 +101,23 @@ out = run("hello", {
   c(string.char(255), "he", "table", 0, 2),
 })
 assert(table.concat(out, ",") == "Hello,河", "exact English erased usable Chinese fallback")
+
+-- 颜文字/符号串不得被「词组优先」提前（用户第三十轮：大幅减小符号权重）
+local KAOMOJI = [["无敌幻影脚！ヽ(ヽ `д′)ヽ`д′)ヽ`д′)┌┛┌┛┌┛★)`з゜)y"]]
+out = run("wudi", {
+  c(KAOMOJI, "wu di", "sentence", 0, 4),
+  c("无敌", "wu di", "sentence", 0, 4),
+  c("武", "wu", "sentence", 0, 2),
+})
+assert(out[1] == "无敌", "kaomoji sentence outranked the normal Chinese word")
+assert(out[#out] == KAOMOJI, "kaomoji was not demoted to the end of the window")
+
+out = run("ai", {
+  c("╮(╯_╰)╭", "ai", "sentence", 0, 2),
+  c("爱", "ai", "sentence", 0, 2),
+})
+assert(out[1] == "爱", "standalone kaomoji outranked the Chinese character")
+assert(out[#out] == "╮(╯_╰)╭", "standalone kaomoji was not demoted")
 '''.replace("LUA_BODY", LUA.read_text(encoding="utf-8-sig"))
     try:
         code = source.encode("utf-8")

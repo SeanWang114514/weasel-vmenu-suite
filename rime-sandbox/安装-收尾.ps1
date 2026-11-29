@@ -3,7 +3,8 @@
 # 本脚本必须放在 Rime 用户目录里（安装.bat 会把整包复制过去，exe 安装器直接
 # 装进去），以自身所在目录为根：
 #   1) 定位小狼毫安装目录（没装则引导运行随包附带的安装器）
-#   2) 开机自启（HKCU\...\Run\RimeVMenuWatcher -> "VMenu.exe" start）
+#   2) 开机自启（HKCU\...\Run 两条：RimeVMenuWatcher -> "VMenu.exe" start，
+#      RimeVoiceOverlay -> VMenuSettings.exe --restart-overlay，让悬浮球也开机就有）
 #   3) 托盘菜单「输入法设置」入口（vmenu-tray-setup.ps1：改字 + 编译部署器代理）
 #   4) 后台服务 + 语音悬浮球（clipboard-sync.bat：VMenu stop/start + VoiceOverlay）
 #   5) 重新部署（WeaselDeployer /deploy，等待完成）+ patch-build-schema 兜底
@@ -65,6 +66,15 @@ try {
     $cmd = '"{0}\VMenu.exe" start' -f $RimeDir
     Set-ItemProperty -Path $run -Name 'RimeVMenuWatcher' -Value $cmd -Type String
     Write-Host 'Autostart: RimeVMenuWatcher registered (VMenu.exe start)'
+    # 语音悬浮球也要开机自启：--restart-overlay 先清旧实例，重复执行安全。
+    $overlayExe = Join-Path $RimeDir 'VMenuSettings.exe'
+    if (Test-Path $overlayExe) {
+        $ov = '"{0}" --restart-overlay --rime "{1}"' -f $overlayExe, $RimeDir
+        Set-ItemProperty -Path $run -Name 'RimeVoiceOverlay' -Value $ov -Type String
+        Write-Host 'Autostart: RimeVoiceOverlay registered (voice overlay at logon)'
+    } else {
+        Write-Host 'Autostart: VMenuSettings.exe missing - overlay autostart skipped.'
+    }
 } catch {
     Write-Host "Autostart FAILED: $($_.Exception.Message)"
 }
