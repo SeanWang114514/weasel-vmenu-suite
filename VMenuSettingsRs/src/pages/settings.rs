@@ -461,7 +461,7 @@ impl SettingsPage {
                 );
                 self.inv();
             }
-            ID_P0..=104 => {
+            ID_P0..=105 => {
                 let i = (id - ID_P0) as usize;
                 let v = !match i {
                     0 => self.fz.an_ang,
