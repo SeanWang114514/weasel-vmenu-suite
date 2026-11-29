@@ -5,6 +5,13 @@
 
 ## 未发布
 
+### 修复 · 符号/颜文字候选污染（输入 tes 出现「无敌幻影脚」「test@example.com」）
+
+- `cn_dicts/kaomoji.dict.yaml` 换成精简版（312 条、8.4 KB）：删掉所有 1~2 字母编码的超长颜文字（如 `无敌幻影脚！ヽ(ヽ …` 原先挂在 `t` / `kmj` 编码上，打单个字母就会冒出来）。
+- `cn_dicts/favorites.dict.yaml` 移除 `test@example.com` / `13800138000` / `我的常用收货地址` 等测试占位条目（改成注释示例），否则安装包一装完输入 `tes` 就会把测试邮箱顶到候选前面。
+- `lua/symbol_gate.lua` 降权规则加强：新增「装饰性码点」判定（箭头 / 数学算符 / 制表符 / 几何图形 / 杂项符号 / 假名含半角 / emoji）与「≥2 个 ASCII 装饰字符」判定。原来 `（>_<）`、`⊙▂⊙`、`╮(￣▽￣")╭`、`\_(ツ)_/` 这类**全角括号**颜文字会因为全角括号被当成正文标点而漏判、混在第一页；现在一律压到末尾（仍可翻页选中，v 符号面板不受影响）。
+- 配套安装包 `weasel-0.17.4.50-installer.exe`：内置二进制回退到 10/17 稳定版（`weasel.dll 1061376` / `weaselx64.dll 1204736` / `WeaselServer.exe 2788352`），配置改用上面这份修好的 `rime-sandbox`，装完即「白底蓝线 + 无符号污染」。
+
 - 语音输入悬浮球改为 Rust 重写版（`VoiceOverlayRs/`）：单个 0.6 MB 可执行文件（原 PyInstaller 版约 90 MB），行为与 `voice-overlay.py` 对齐 —— WASAPI 共享模式采集、WinHTTP 调云端 ASR / 本地 llama-server、UIA 焦点判定与剪贴板回退、分层窗口（UpdateLayeredWindow）UI、热键轮询与配置热更新（改 `voice-settings.txt` 立即生效）。仓库内 `rime-sandbox/VoiceOverlay.exe` 已替换为该版本，安装包与 `语音输入-悬浮球.bat` 无需改动（文件名不变）。
 - 新增 `lua/symbol_gate.lua`：特殊符号、颜文字、表情包（emoji）候选一律降权 —— 滤镜挂在链末（`simplifier@emoji` 之后才看得到 emoji），窗口内稳定划分后把符号类候选整体压到末尾；条目仍可翻页选中，v 符号面板、英文候选、常用语、置顶词不受影响。
 - 修复「重启电脑后语音悬浮球与设置入口消失」：安装脚本与新增的 `自启-注册.ps1` / `修复开机自启.bat` 会同时登记 `RimeVMenuWatcher`（VMenu.exe start）与 `RimeVoiceOverlay`（VMenuSettings.exe --restart-overlay）两条开机自启项。

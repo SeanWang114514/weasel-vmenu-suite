@@ -48,39 +48,51 @@ local function is_latin(cp)
     or (cp >= 0x1E00 and cp <= 0x1EFF)
 end
 
-local function is_emoji(cp)
-  return (cp >= 0x2600 and cp <= 0x27BF)    -- 杂项符号 / 装饰符号
-    or (cp >= 0x1F000 and cp <= 0x1FAFF)    -- 表情 / 图标 / 旗帜
-    or (cp >= 0xFE00 and cp <= 0xFE0F)      -- 变体选择符
-    or (cp >= 0x2190 and cp <= 0x21FF)      -- 箭头
-    or (cp >= 0x2B00 and cp <= 0x2BFF)      -- 星形 / 方框
+-- 装饰性码点：箭头 / 数学算符 / 制表符 / 几何图形 / 杂项符号 / 星星 /
+-- 假名（含半角） / 变体选择符 / emoji。出现在候选里基本都是颜文字、符号串。
+local function is_decor(cp)
+  return (cp >= 0x2190 and cp <= 0x21FF)    -- 箭头
+    or (cp >= 0x2200 and cp <= 0x23FF)      -- 数学算符 / 制表符
     or (cp >= 0x2460 and cp <= 0x24FF)      -- ①②③
-    or (cp >= 0x25A0 and cp <= 0x25FF)      -- ■ ▲ ✓
+    or (cp >= 0x2500 and cp <= 0x27BF)      -- 制表 / 几何 / 杂项符号 / 装饰
+    or (cp >= 0x2B00 and cp <= 0x2BFF)      -- 星形 / 方框
+    or (cp >= 0x3040 and cp <= 0x30FF)      -- 平假名 / 片假名
+    or (cp >= 0xFE00 and cp <= 0xFE0F)      -- 变体选择符
+    or (cp >= 0xFF61 and cp <= 0xFF9F)      -- 半角片假名（颜文字常用 ｡･）
+    or (cp >= 0x1F000 and cp <= 0x1FAFF)    -- emoji
     or cp == 0x200D
 end
 
--- 判定「符号串 / 表情包」
---   weird = 既不是 ASCII、汉字、正常标点，也不是拉丁扩展字母的码点个数
---   emoji = 其中属于 emoji/符号区段的个数
+-- 颜文字里高频的 ASCII 装饰字符（成对出现即可判定为符号串）
+local ASCII_DECOR = {}
+for ch in ("^_~*\\/|<>{}[]`"):gmatch(".") do ASCII_DECOR[ch] = true end
+
+-- 判定「符号串 / 颜文字 / 表情包」
+--   ① 含装饰性码点（箭头/数学/制表/几何/杂项/假名/emoji）→ 符号
+--   ② 含 >=2 个 ASCII 装饰字符（如 （>_<）、\_(ツ)_/）→ 符号
+--   ③ 其余怪符号按数量 / 占比兜底
 local function is_symbolish(text)
   if type(text) ~= "string" or text == "" then return false end
-  local total, weird, emoji = 0, 0, 0
+  local total, weird, decor, ascii_decor = 0, 0, 0, 0
   for _, cp in utf8.codes(text) do
     total = total + 1
-    if cp < 0x7F or is_cjk(cp) or is_neutral_punct(cp) or is_latin(cp) then
+    if cp < 0x7F then
+      if ASCII_DECOR[string.char(cp)] then ascii_decor = ascii_decor + 1 end
+    elseif is_cjk(cp) or is_neutral_punct(cp) or is_latin(cp) then
       -- 正常文字 / 正常标点：不计
-    elseif is_emoji(cp) then
+    elseif is_decor(cp) then
       weird = weird + 1
-      emoji = emoji + 1
+      decor = decor + 1
     else
       weird = weird + 1
     end
   end
+  if decor > 0 then return true end           -- 含装饰性码点一律算符号
+  if ascii_decor >= 2 then return true end    -- 两个以上 ASCII 装饰字符
   if weird == 0 then return false end
-  if emoji > 0 then return true end          -- 含表情一律算符号
-  if total <= 2 then return true end         -- 单个怪符号（如 ∫）算符号
-  if weird >= 2 then return true end         -- 两个以上怪符号
-  return weird * 100 >= total * 20           -- 怪符号占比 >= 20%
+  if total <= 2 then return true end
+  if weird >= 2 then return true end
+  return weird * 100 >= total * 20
 end
 
 local function is_vmenu_type(ty)
