@@ -15,13 +15,17 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{AttachThreadInput, CreateMutexW, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Controls::DRAWITEMSTRUCT;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    keybd_event, GetAsyncKeyState, SetFocus, KEYEVENTF_KEYUP,
+};
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const WM_APP_FLAG: u32 = WM_APP + 1;
+static PAINT_LOGGED: AtomicBool = AtomicBool::new(false);
 const ID_TIMER_FLAG: usize = 1;
 const ID_TIMER_CLOCK: usize = 2;
 /// 当前页的轻量轮询（剪贴板页用来自动跟上 clipboard-cache.txt 的改动）
@@ -252,11 +256,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             SetTimer(Some(hwnd), ID_TIMER_CLOCK, 10_000, None);
             SetTimer(Some(hwnd), ID_TIMER_POLL, 1_500, None);
+            // 隐藏创建的窗口收不到 WM_SIZE（实测），必须自己取一次客户区，
+            // 否则 viewport 一直是 0，首帧 paint 整个空白。
+            a.viewport = client_rect(hwnd);
             relayout_and_invalidate();
             LRESULT(0)
         }
         WM_SIZE => {
-            app().viewport = client_rect(hwnd);
+            let cr = client_rect(hwnd);
+            {
+                let a = app();
+                a.viewport = cr;
+                winlog(&format!("wm_size w={} h={} dpi={}", cr.right, cr.bottom, a.dpi));
+            }
             relayout_and_invalidate();
             LRESULT(0)
         }
@@ -291,12 +303,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if !handled && in_viewport(x, y) {
                 handled = page_event(|p, ctx| p.on_lbutton_down(x, y, ctx));
             }
-            if !handled {
-                // 点在空白处：收起设置窗口（用户要求：单击空白即关闭）。
-                // 只能隐藏不能 DestroyWindow —— 窗口是启动时创建的唯一实例，
-                // 销毁后下次按 v1 就没窗口可显示了。
+            // 窗口里面的点击一律不关闭（用户要求：只有点窗口外面才会收起）。
+            // 空白处只当没点，窗口留在原地；关闭交给 WM_ACTIVATE 的「点到外面」判定。
+            let _ = handled;
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            // 「点窗口外面才关」：只有当失去激活的同一时刻鼠标左键正被按下（=真的点了别处）
+            // 才隐藏。输入法候选窗/其他程序抢焦点、窗口刚弹出时的焦点抖动都不算。
+            let reason = (wp.0 & 0xffff) as u32;
+            if reason == 0 {
                 unsafe {
-                    let _ = ShowWindow(hwnd, SW_HIDE);
+                    if (GetAsyncKeyState(0x01) as u16) & 0x8000 != 0 {
+                        let next = HWND(lp.0 as *mut c_void);
+                        let mut my_pid = 0u32;
+                        let mut next_pid = 0u32;
+                        let _ = GetWindowThreadProcessId(hwnd, Some(&mut my_pid as *mut u32));
+                        if !next.is_invalid() {
+                            let _ = GetWindowThreadProcessId(next, Some(&mut next_pid as *mut u32));
+                        }
+                        // 跳到自己进程的其它窗口（弹层、无边框对话框）不算「外面」
+                        if next.is_invalid() || next_pid != my_pid {
+                            conceal(hwnd);
+                        }
+                    }
                 }
             }
             LRESULT(0)
@@ -358,16 +388,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if tab != usize::MAX {
                         app().switch_tab(tab);
                     }
-                    // 每次按下 v1 弹出都回到屏幕最上方
+                    // 每次按下 v1 弹出都回到屏幕最上方，并压到所有普通窗口之上
                     place_top(hwnd);
-                    unsafe {
-                        let _ = ShowWindow(hwnd, SW_SHOW);
-                        let _ = SetForegroundWindow(hwnd);
-                    }
+                    raise(hwnd);
                 }
-                2 => unsafe {
-                    let _ = ShowWindow(hwnd, SW_HIDE);
-                },
+                2 => conceal(hwnd),
                 3 => unsafe {
                     let _ = DestroyWindow(hwnd);
                 },
@@ -448,6 +473,74 @@ fn measure_tab(t: &str, a: &App) -> i32 {
         let w = d.text_width(t, a.fonts.tab);
         ReleaseDC(Some(a.hwnd), hdc);
         w + scale(34, a.dpi)
+    }
+}
+
+/// 把窗口抬到最上层并尽量激活。
+/// 按 v1 时本进程不是前台进程，光 ShowWindow 会被 Chrome 等前台窗口整个盖住，
+/// 用户看起来就是「按了没反应」。TOPMOST→NOTOPMOST 这一步不依赖前台权限，
+/// 能让窗口稳定浮到当时最前面，再尝试拿前台焦点。
+fn winlog(msg: &str) {
+    use std::io::Write;
+    let p = std::env::temp_dir().join("vmsettings-window.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
+        let _ = writeln!(f, "[{}] {}", now_clock(), msg);
+    }
+}
+
+/// 抢前台：本进程不是前台进程时 SetForegroundWindow 会被系统拒绝，
+/// 先用 AttachThreadInput 挂到当前前台线程，再模拟一次 ALT 抬起取得前台设置权限，
+/// 然后 BringWindowToTop + SetForegroundWindow + SetFocus。
+fn force_foreground(hwnd: HWND) {
+    unsafe {
+        let fg = GetForegroundWindow();
+        let tid = GetWindowThreadProcessId(fg, None);
+        let cur = GetCurrentThreadId();
+        let mut attached = false;
+        if tid != 0 && tid != cur && AttachThreadInput(cur, tid, true).as_bool() {
+            attached = true;
+        }
+        keybd_event(0x12, 0, KEYEVENTF_KEYUP, 0);
+        let _ = BringWindowToTop(hwnd);
+        let fgok = SetForegroundWindow(hwnd).as_bool();
+        let _ = SetFocus(Some(hwnd));
+        if attached {
+            let _ = AttachThreadInput(cur, tid, false);
+        }
+        let now = GetForegroundWindow();
+        winlog(&format!(
+            "force_foreground attached={} fgok={} foreground_is_us={}",
+            attached,
+            fgok,
+            now == hwnd
+        ));
+    }
+}
+
+fn raise(hwnd: HWND) {
+    unsafe {
+        let topmost = HWND(-1isize as *mut c_void);
+        let before = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        let _ = SetWindowPos(hwnd, Some(topmost), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        force_foreground(hwnd);
+        let after = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        winlog(&format!(
+            "raise ex_before=0x{:X} ex_after=0x{:X} topmost={} foreground_is_us={}",
+            before,
+            after,
+            (after & 0x8) != 0,
+            GetForegroundWindow() == hwnd
+        ));
+    }
+}
+
+/// 收起窗口：必须先退出 TOPMOST，否则隐藏后层级标记会留在窗口上。
+fn conceal(hwnd: HWND) {
+    unsafe {
+        let notopmost = HWND(-2isize as *mut c_void);
+        let _ = SetWindowPos(hwnd, Some(notopmost), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        let _ = ShowWindow(hwnd, SW_HIDE);
     }
 }
 
@@ -568,6 +661,10 @@ fn paint(hwnd: HWND) {
         let mut ps = PAINTSTRUCT::default();
         let hdc = BeginPaint(hwnd, &mut ps);
         let a = app();
+        if a.viewport.right <= 0 || a.viewport.bottom <= 0 {
+            a.viewport = client_rect(hwnd);
+            relayout_and_invalidate();
+        }
         let w = a.viewport.right;
         let h = a.viewport.bottom;
         // 双缓冲
@@ -576,6 +673,16 @@ fn paint(hwnd: HWND) {
         let ob = SelectObject(mdc, bmp.into());
         let d = Draw::new(mdc);
         d.fill(rect(0, 0, w, h), BG);
+        if !PAINT_LOGGED.swap(true, Ordering::SeqCst) {
+            winlog(&format!(
+                "paint w={} h={} tabs={} dpi={} cur={}",
+                w,
+                h,
+                a.tab_rects.len(),
+                a.dpi,
+                a.cur
+            ));
+        }
 
         // 标签栏
         for (i, t) in a.tabs.iter().enumerate() {
@@ -741,7 +848,7 @@ fn main() {
         let sd = { let v = GetDpiForSystem() as i32; if v > 0 { v } else { 96 } };
         let (ww, wh) = (976 * sd / 96, 659 * sd / 96);
         let hwnd = CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
+            WS_EX_TOPMOST,
             cls,
             w!("小狼 v 功能 · 可视化设置"),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
@@ -761,8 +868,7 @@ fn main() {
         // 初始可见性：常驻进程默认隐藏（与 C# 版一致：开机自启不弹窗）
         a.pages[a.cur].set_visible(true);
         if show_now {
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(hwnd);
+            raise(hwnd);
         }
         spawn_flag_watcher(hwnd, rime_dir.clone());
         let mut msg = MSG::default();
