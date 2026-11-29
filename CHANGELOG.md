@@ -5,6 +5,7 @@
 
 ## 未发布
 
+- 语音输入悬浮球改为 Rust 重写版（`VoiceOverlayRs/`）：单个 0.6 MB 可执行文件（原 PyInstaller 版约 90 MB），行为与 `voice-overlay.py` 对齐 —— WASAPI 共享模式采集、WinHTTP 调云端 ASR / 本地 llama-server、UIA 焦点判定与剪贴板回退、分层窗口（UpdateLayeredWindow）UI、热键轮询与配置热更新（改 `voice-settings.txt` 立即生效）。仓库内 `rime-sandbox/VoiceOverlay.exe` 已替换为该版本，安装包与 `语音输入-悬浮球.bat` 无需改动（文件名不变）。
 - 新增 `lua/symbol_gate.lua`：特殊符号、颜文字、表情包（emoji）候选一律降权 —— 滤镜挂在链末（`simplifier@emoji` 之后才看得到 emoji），窗口内稳定划分后把符号类候选整体压到末尾；条目仍可翻页选中，v 符号面板、英文候选、常用语、置顶词不受影响。
 - 修复「重启电脑后语音悬浮球与设置入口消失」：安装脚本与新增的 `自启-注册.ps1` / `修复开机自启.bat` 会同时登记 `RimeVMenuWatcher`（VMenu.exe start）与 `RimeVoiceOverlay`（VMenuSettings.exe --restart-overlay）两条开机自启项。
 - 词组优先不再把颜文字提到首位：`cn_dicts/kaomoji` 里带汉字前缀的颜文字（如「无敌幻影脚！ヽ(ヽ …」）以前会被当成中文词组排到第一，现在归入符号桶统一后置。
