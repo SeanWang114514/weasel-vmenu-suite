@@ -57,3 +57,11 @@ pwsh -File .\verify.ps1     # --selftest / --copy-text / --probe-focus / --toast
 
 把 `voice-overlay.exe` 放到 Rime 用户目录旁的部署目录（默认 `D:\rime-sandbox`），替换旧的 PyInstaller 版即可；
 设置窗口的「重启悬浮球」走 `VMenuSettings.exe --restart-overlay --rime <目录>`，通过日志里的 `overlay started` 判断成功。
+
+## 已知差异 / 限制（相对 Python 版）
+
+- **超时错误文案近似**：WinHTTP 的 `0x80072EE2` 统一映射成 `timeout after Ns`，HTTP 错误写成 `HTTP Error <status>`；Python 版是 `URLError('timed out')` 等原文。行为等价（都是失败即降级/报错），只是日志字样不同。
+- **WinHTTP 阶段超时可能晚到约 2 倍**（内部重试），所以 `send()` 另加整体 deadline 兜底；SSE 长流故意不设整体 deadline（否则会掐断合法长流）。
+- **WinKeyGate 未实现**：Rust 版只做 20 ms `GetAsyncKeyState` 轮询、不装键盘钩子（日志 `keyboard poller started (20ms, no hook)`）。若某台机器上微信输入法 3.0 用 `WH_KEYBOARD_LL` 吞掉 Ctrl+Win，需要把热键改成不含 Win 的组合（如 `Ctrl+Alt+Space`）。
+- **本地 ASR 模型发现顺序**：`RIME_VOICE_DIR` → exe 所在目录 → `D:\VibeCoding\输入法`；部署时把两个 `.gguf` 与 exe 放同一目录即可自动命中。
+- `--canvas` / `--debug-opaque` 参数保留兼容，但实际都走分层窗口渲染（Rust 版没有 Tk 画布那条老路径）。
