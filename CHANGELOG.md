@@ -5,6 +5,13 @@
 
 ## 未发布
 
+### 新功能 · 数字常用语（裸打 131 直接出完整常用词）
+
+- 新增 `lua/numfav_processor.lua`：输入框为空时，如果按下的数字是某条「纯数字编码」常用语编码的开头，就把它推进组合（`2026` 这类普通数字第一键照旧原样进应用，完全不受影响）。数字组合中再按数字仍可能命中就继续组合，否则整串数字立刻上屏；数字组合中按回车 → 数字一次性原样上屏；按字母/标点 → 先把数字上屏，字母继续走正常拼音流程（不吞键、不重复）。
+- 新增 `lua/numfav_translator.lua`：数字输入打满 3 位才出常用语（与 `vmenu_core.FAV_MIN_KEY = 3` 的既定规则一致），编码完全相同的条目排第一，同时保留「数字上屏」候选。于是裸打 `131` 候选里直接出现 `13122500717 常用语 131`，空格选中、回车取数字。
+- 修复「按 a 变成数字」：Windows 下字母 a~i 的 keycode 与小键盘 `KP_1`~`KP_9` 完全重合（都是 0x61~0x69），旧实现把字母当小键盘数字，导致数字组合中按 a 会多冒一个数字。现在用 `key:repr()` 是否含 `KP` 判定小键盘。
+- `rime_ice.custom.yaml`：`engine/processors` 插入 `lua_processor@*numfav_processor`（排在 `menu_processor` 之后、`select_character` 之前），`engine/translators` 追加 `lua_translator@*numfav_translator`。
+
 ### 修复 · 符号/颜文字候选污染（输入 tes 出现「无敌幻影脚」「test@example.com」）
 
 - `cn_dicts/kaomoji.dict.yaml` 换成精简版（312 条、8.4 KB）：删掉所有 1~2 字母编码的超长颜文字（如 `无敌幻影脚！ヽ(ヽ …` 原先挂在 `t` / `kmj` 编码上，打单个字母就会冒出来）。

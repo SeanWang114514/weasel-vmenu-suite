@@ -16,6 +16,7 @@ patch:
   # 1) 处理器：v 菜单按键拦截必须排在 speller / selector 之前
   engine/processors:
     - lua_processor@*menu_processor
+    - lua_processor@*numfav_processor         # 裸打数字编码 → 数字常用语（必须排在 speller 之前）
     - lua_processor@*select_character
     - lua_processor@*smart_punct
     - ascii_composer
@@ -30,6 +31,7 @@ patch:
   # 2) 翻译器：菜单 / 设置 / 剪贴板 / 收藏（合并为一个，减少每键开销）
   engine/translators/+:
     - lua_translator@*lua_menu
+    - lua_translator@*numfav_translator       # 数字常用语正文候选（打满 3 位才出）
 
   # 3) 滤镜：fuzzy_filter 必须排最前（要在 corrector 读取 ［拼音］ 注释之前拿到拼音）；
   #         phrase_first（词组优先）排在 v_filter 之后、predict/pin_cand 之前：
