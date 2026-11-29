@@ -216,6 +216,12 @@ fn spawn_flag_watcher(hwnd: HWND, rime: PathBuf) {
                 } else if let Some(n) = t.strip_prefix("tab:") {
                     cmd = 1;
                     tab = n.trim().parse().unwrap_or(0);
+                } else if t.bytes().all(|b| b.is_ascii_digit()) {
+                    // 兼容 lua（lua/vmenu_core.lua 的 M.request_gui）写入的 Unix 时间戳。
+                    // 旧协议只有 PowerShell 守护脚本用「文件是否存在」判断，内容随意；
+                    // 这里必须把纯数字也当成「打开」，否则 v 菜单点「设置」会被本进程
+                    // 以 60ms 的轮询抢先删掉标记文件、却不弹窗（旧脚本也再也看不到它）。
+                    cmd = 1;
                 }
                 unsafe {
                     let _ = PostMessageW(Some(hwnd), WM_APP_FLAG, WPARAM(cmd as usize), LPARAM(tab as isize));
