@@ -16,12 +16,13 @@
 - **点击窗口外面真的会收起了**：本机 `SetWindowPos(HWND_TOPMOST)` 会返回成功但 `TOPMOST` 位不落地，窗口并不总能拿到激活，`WM_ACTIVATE` 经常根本不来，靠「失去激活 + 左键按下」判「点了外面」不可靠。现在改成 60ms 轮询一次鼠标左键：只要**按下的位置落在窗口矩形之外**就收起，与底下是桌面、Chrome 还是别的程序无关；窗口内部任意点击仍然不会关。
 - **修复窗口被 Chrome 等前台窗口整块盖住（按 v1 像没反应）**：创建时加 `WS_EX_TOPMOST`，弹出时 `AttachThreadInput` + 模拟 ALT 抬起抢前台再 `SetForegroundWindow`，实测 `exstyle` 0x108、`foreground` 为本窗口。
 
-### 新功能 · 数字常用语（裸打 131 直接出完整常用词）
+### 变更 · 数字常用语改为显式入口（裸数字不再进候选）
 
-- 新增 `lua/numfav_processor.lua`：输入框为空时，如果按下的数字是某条「纯数字编码」常用语编码的开头，就把它推进组合（`2026` 这类普通数字第一键照旧原样进应用，完全不受影响）。数字组合中再按数字仍可能命中就继续组合，否则整串数字立刻上屏；数字组合中按回车 → 数字一次性原样上屏；按字母/标点 → 先把数字上屏，字母继续走正常拼音流程（不吞键、不重复）。
-- 新增 `lua/numfav_translator.lua`：数字输入打满 3 位才出常用语（与 `vmenu_core.FAV_MIN_KEY = 3` 的既定规则一致），编码完全相同的条目排第一，同时保留「数字上屏」候选。于是裸打 `131` 候选里直接出现 `13122500717 常用语 131`，空格选中、回车取数字。
-- 修复「按 a 变成数字」：Windows 下字母 a~i 的 keycode 与小键盘 `KP_1`~`KP_9` 完全重合（都是 0x61~0x69），旧实现把字母当小键盘数字，导致数字组合中按 a 会多冒一个数字。现在用 `key:repr()` 是否含 `KP` 判定小键盘。
-- `rime_ice.custom.yaml`：`engine/processors` 插入 `lua_processor@*numfav_processor`（排在 `menu_processor` 之后、`select_character` 之前），`engine/translators` 追加 `lua_translator@*numfav_translator`。
+- **行为变更（用户要求）**：输入框为空时按数字，就是往应用里打那个数字 —— 不进输入法组合、不弹候选。`2026` 打进浏览器地址栏 / Excel 单元格 / 聊天框还是 `2026`，`131` 也是 `131`；回车交给应用自己处理（换行 / 确认），输入法不插手。
+- 纯数字编码的常用语改走显式入口：`v` → `f`，输入框显示 `vn`，把数字编码完整打满 → 候选出现该条常用语 → **回车一次**上屏；编码不存在则回车不上屏并清空；退格删一位，`Esc` 整条取消。
+- 删除旧实现：`lua/numfav_processor.lua`、`lua/numfav_translator.lua` 已从仓库、安装包模板与用户目录移除，`rime_ice.custom.yaml` 里 `lua_processor@*numfav_processor` / `lua_translator@*numfav_translator` 两行注册同时删除（改动前的文件留了 `.pre-numfav-fix-20261129` 备份）。`vmenu_core.lua:828` 的 `fav_hit` 本来就对纯数字编码返回 nil，现在两条路径一致。
+- **引擎级回归（真实 librime 1.16.0 Nova 版 + 本机真实 profile 副本，不经 TSF）**：新增 `tools/rime_key_qa.py`，11/11 通过 —— 裸数字 `1` / `131` / `2026` / `0` 全部 `handled=False`、输入框空、无 commit；空输入 `Return` 与 `KP_Enter` 均 `handled=False`（应用拿到回车）；`1`+回车+`3`+回车连续直通；`-` 前面有没有数字都只上屏 `-`（行为未变）；`v` `f` `9 9 8 8 7 7` 输入框渐变 `vn`→`vn998877`，**回车一次**上屏 `QA测试词`；`v f 1 2 3 4 5 6`（无此编码）回车不产生 commit 且输入清空。
+- 已知限制：字母编码常用语的「第 2 位候选 + 回车」依赖编译后的 `favorites` 词典，本 harness 没有重编译该词典，所以这轮没有复测字母条目。
 
 ### 修复 · 符号/颜文字候选污染（输入 tes 出现「无敌幻影脚」「test@example.com」）
 
