@@ -5,7 +5,7 @@
 #   1. 内部编码全部使用纯字母（v / vset / vsetc / vsetf / vsetcmm …），
 #      与 symbols_v.yaml 的任何键都不冲突，因此不需要再改动 punctuator/symbols，
 #      v2 / v3 等原版符号编码保持完好。
-#   2. v → 4 进入「原符号模式」后，处理器完全放行，v 恢复原版行为
+#   2. v → 6 进入「原符号模式」后，处理器完全放行，v 恢复原版行为
 #      （例如接着按 2 得到 v2 的「二」变体、按 a 得到 ā á ǎ à）。
 patch:
   key_binder/bindings/+:

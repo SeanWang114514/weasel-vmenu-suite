@@ -36,8 +36,6 @@ const ASR_LANGUAGE_DEFAULT: &str = "zh";
 const ASR_DEVICE_DEFAULT: &str = "auto";
 const LOCAL_MODEL_NAME: &str = "Qwen3-ASR-0.6B-Q8_0.gguf";
 const LOCAL_MMPROJ_NAME: &str = "mmproj-Qwen3-ASR-0.6B-Q8_0.gguf";
-const LOCAL_MODEL_DIR_FALLBACK: &str = "D:\\VibeCoding\\输入法";
-const LLAMA_LEGACY_DIR: &str = "D:\\王修翊\\llama.cpp";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// 无清晰语音时模型可能把 server 的 ASR 提示词原样吐出来，必须过滤。
 const PROMPT_ECHOES: [&str; 4] = [
@@ -80,6 +78,20 @@ fn setting_or(key: &str, fallback: &str) -> String {
     }
 }
 
+/// %LOCALAPPDATA%\vmenu —— 用户级模型/运行时目录（发布包里不写死任何盘符）。
+fn local_app_data_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| exe_dir())
+}
+
+/// %APPDATA%\Rime 的父目录（同上，用于用户级模型目录）。
+fn user_app_data_dir() -> PathBuf {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| exe_dir())
+}
+
 fn exe_dir() -> PathBuf {
     std::env::current_exe()
         .ok()
@@ -94,7 +106,7 @@ fn find_llama_dir() -> String {
         cands.push(v);
     }
     cands.push(exe_dir().join("llama.cpp").to_string_lossy().to_string());
-    cands.push(LLAMA_LEGACY_DIR.to_string());
+    cands.push(local_app_data_dir().join("vmenu").join("llama.cpp").to_string_lossy().to_string());
     for c in cands {
         if !c.is_empty() && Path::new(&c).join("llama-server.exe").is_file() {
             return c;
@@ -111,7 +123,8 @@ fn find_file(name: &str) -> String {
         dirs.push(v);
     }
     dirs.push(exe_dir().to_string_lossy().to_string());
-    dirs.push(LOCAL_MODEL_DIR_FALLBACK.to_string());
+    dirs.push(exe_dir().join("models").to_string_lossy().to_string());
+    dirs.push(user_app_data_dir().join("Rime").join("voice-models").to_string_lossy().to_string());
     for d in &dirs {
         if !d.is_empty() && Path::new(d).join(name).is_file() {
             return Path::new(d).join(name).to_string_lossy().to_string();
