@@ -1,8 +1,23 @@
 customization:
   distribution_code_name: Weasel
-  distribution_version: 0.17.0
+  distribution_version: 0.17.4
   generator: "Weasel::UIStyleSettings"
-  modified_time: "Sun Sep  6 10:49:15 2026"
+  modified_time: "Sat Sep 12 21:26:07 2026"
   rime_version: 1.13.1
 patch:
-  "style/color_scheme": steam
+  "style/color_scheme": clean_blue_bar
+  "style/mark_text": "▏"
+  "style/layout/max_width": 1100   # 原有候选框宽度
+  "style/layout/candidate_spacing": 8
+  "style/layout/hilite_spacing": 4
+  "style/layout/hilite_padding": 6
+  "style/layout/corner_radius": 12
+  "style/layout/round_corner": 10
+  # 序号：整行候选都不显示序号（改用候选注释里的数字给第一行编号）
+  "style/label_format": " "   # 序号位置留空（数字改由候选注释显示）
+  # ---- 鼠标在候选窗上的行为 ----
+  # 滚轮只翻页、不选词：false 会让滚轮变成「选中下一个候选」，容易误选
+  "style/paging_on_scroll": true
+  # 悬停不改高亮（none = 无动作）
+  "style/hover_type": none
+  "style/mouse_hover_ms": 0
