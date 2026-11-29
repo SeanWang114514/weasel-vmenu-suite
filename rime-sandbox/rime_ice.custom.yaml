@@ -10,6 +10,8 @@
 patch:
   key_binder/bindings/+:
     - { when: always, accept: "Shift+space", toggle: full_shape }
+    - { when: always, accept: "Control+Shift+2", toggle: ascii_mode }
+    - { when: always, accept: "Control+Shift+at", toggle: ascii_mode }
 
   # 1) 处理器：v 菜单按键拦截必须排在 speller / selector 之前
   engine/processors:
