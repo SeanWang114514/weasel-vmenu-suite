@@ -69,6 +69,10 @@ pub trait Page {
     fn set_visible(&mut self, _v: bool) {}
     /// 切到本页（或从标记文件打开本页）时调用：重新读文件、刷新列表。
     fn on_show(&mut self, _ctx: &mut Ctx) {}
+    /// 定时轮询（只有当前页每 1.5s 收到一次）：返回 true 表示内容变了、需要重绘。
+    fn on_timer(&mut self, _ctx: &mut Ctx) -> bool {
+        false
+    }
     fn on_lbutton_down(&mut self, _x: i32, _y: i32, _ctx: &mut Ctx) {}
     fn on_lbutton_up(&mut self, _x: i32, _y: i32, _ctx: &mut Ctx) {}
     fn on_dbl_click(&mut self, _x: i32, _y: i32, _ctx: &mut Ctx) {}

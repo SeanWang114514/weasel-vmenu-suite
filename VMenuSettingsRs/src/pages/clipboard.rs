@@ -95,6 +95,8 @@ pub struct ClipboardPage {
     list: ui::ListView,
     clip: Vec<String>,
     info: String,
+    /// clipboard-cache.txt 当前的 (字节数, mtime_ns)，用来做自动刷新判断
+    sig: (u64, u64),
     hover: u32,
     pressed: u32,
 }
@@ -114,6 +116,7 @@ impl ClipboardPage {
             list: ui::ListView::new(&["序", "剪贴板内容（最新在最上面）"], &[52, 720], false, 21),
             clip: Vec::new(),
             info: String::new(),
+            sig: (0, 0),
             hover: 0,
             pressed: 0,
         }
@@ -133,8 +136,26 @@ impl ClipboardPage {
         data::Paths::new(&self.rime)
     }
 
+    /// 剪贴板缓存的变更指纹（文件长度 + 修改时间）
+    fn sig_now(&self) -> (u64, u64) {
+        let p = self.paths();
+        match std::fs::metadata(&p.clip) {
+            Ok(m) => {
+                let ns = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0);
+                (m.len(), ns)
+            }
+            Err(_) => (0, 0),
+        }
+    }
+
     /// 重新读文件并重建列表（C# RefreshClipboard）
     fn refresh(&mut self) {
+        self.sig = self.sig_now();
         let p = self.paths();
         self.clip = data::load_clipboard(&p);
         let set = data::Settings::load(&p);
@@ -147,6 +168,17 @@ impl ClipboardPage {
             data::MAX_PAGE
         );
         self.rebuild_rows();
+    }
+
+    /// 自动刷新用：重读文件，但尽量保留用户的选中行与滚动位置
+    fn refresh_keep(&mut self) -> usize {
+        let before = self.clip.len();
+        let sel = self.list.sel.clone();
+        let scroll = self.list.scroll;
+        self.refresh();
+        self.list.sel = sel.into_iter().filter(|&i| i < self.clip.len()).collect();
+        self.list.scroll = scroll.min(self.list.max_scroll(self.dpi).max(0));
+        self.clip.len().saturating_sub(before)
     }
 
     fn rebuild_rows(&mut self) {
@@ -197,7 +229,7 @@ impl ClipboardPage {
             ("复制到剪贴板", ui::BTN_PLAIN, ID_COPY),
             ("删除选中", ui::BTN_DANGER_OUTLINE, ID_DEL),
             ("清空全部", ui::BTN_DANGER, ID_CLEAR),
-            ("重新载入", ui::BTN_PLAIN, ID_RELOAD),
+            ("刷新列表", ui::BTN_PLAIN, ID_RELOAD),
             ("把选中项置顶", ui::BTN_PLAIN, ID_TOP),
         ];
         self.btns.clear();
@@ -271,7 +303,7 @@ impl ClipboardPage {
 
     fn act_reload(&mut self, ctx: &mut Ctx) {
         self.refresh();
-        ctx.set_status("已重新载入", true);
+        ctx.set_status(format!("已刷新，当前 {} 条", self.clip.len()), true);
     }
 
     fn act_top(&mut self, ctx: &mut Ctx) {
@@ -382,6 +414,21 @@ impl Page for ClipboardPage {
         self.refresh();
         self.list.scroll = 0;
         self.inv();
+    }
+
+    /// 本页在前台时每 1.5s 检查一次 clipboard-cache.txt：
+    /// 输入法（VMenu.exe sync）复制到新内容会立刻写盘，这里跟上，不用手动点刷新。
+    fn on_timer(&mut self, ctx: &mut Ctx) -> bool {
+        let now = self.sig_now();
+        if now == self.sig {
+            return false;
+        }
+        let added = self.refresh_keep();
+        if added > 0 {
+            ctx.set_status(format!("剪贴板历史已更新：新增 {} 条，共 {} 条", added, self.clip.len()), true);
+        }
+        self.inv();
+        true
     }
 
     fn on_mouse_move(&mut self, x: i32, y: i32, _ctx: &mut Ctx) {

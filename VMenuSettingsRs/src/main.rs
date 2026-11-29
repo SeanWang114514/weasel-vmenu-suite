@@ -24,6 +24,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub const WM_APP_FLAG: u32 = WM_APP + 1;
 const ID_TIMER_FLAG: usize = 1;
 const ID_TIMER_CLOCK: usize = 2;
+/// 当前页的轻量轮询（剪贴板页用来自动跟上 clipboard-cache.txt 的改动）
+const ID_TIMER_POLL: usize = 3;
 
 #[derive(Clone, Copy)]
 pub struct Fonts {
@@ -249,6 +251,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 a.pages[i].build(hwnd, dpi, &rime, &fonts);
             }
             SetTimer(Some(hwnd), ID_TIMER_CLOCK, 10_000, None);
+            SetTimer(Some(hwnd), ID_TIMER_POLL, 1_500, None);
             relayout_and_invalidate();
             LRESULT(0)
         }
@@ -366,6 +369,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 app().clock = now_clock();
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            } else if wp.0 == ID_TIMER_POLL {
+                // 当前页自己决定要不要重读文件（剪贴板页做 mtime 轮询）
+                let changed = page_event(|p, ctx| p.on_timer(ctx));
+                if changed {
+                    relayout_and_invalidate();
                 }
             }
             LRESULT(0)
