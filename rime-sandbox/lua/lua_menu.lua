@@ -260,7 +260,12 @@ local function gen(input, seg, env)
   if mode == "numfav" then
     local digits = code:sub(3)
     local hit = core.fav_exact(digits)
-    yield(item(seg, "vmenu", hit and "回车插入常用语" or "输入数字常用语编码", digits))
+    if hit then
+      -- 命中时直接把常用语的正文显示成候选，用户能看见要上屏的内容
+      yield(item(seg, "vmenu", hit.word, digits))
+    else
+      yield(item(seg, "vmenu", "输入数字常用语编码", digits))
+    end
     return
   end
 

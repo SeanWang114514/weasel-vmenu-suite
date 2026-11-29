@@ -30,8 +30,11 @@ local M = {}
 
 local STRONG_P = 0.02   -- P(首字|上文字) 达到这个概率才提到前面
 local MAX_PROMOTE = 3   -- 最多往前提几个
-local BUFFER_CAP = 100  -- 重排时最多缓冲多少条候选（pin_cand 同量级）
-local CACHE_CAP = 48    -- bucket 解析缓存上限（防止长会话内存增长）
+local BUFFER_CAP = 32   -- 重排时最多缓冲多少条候选（原 100，卡顿优化下调）
+local CACHE_CAP = 256   -- bucket 解析缓存上限（原 48；调大避免反复解析同一首字）
+-- 【卡顿优化】每次调用 t:match("^"..utf8.charpattern) 都会重新编译一次 Lua 模式，
+-- 每个候选一次、每键上百次，是 predict_filter 的主要开销。这里预先编译成常量。
+local FIRST_PAT = "^" .. utf8.charpattern
 
 local data = nil        -- 文件全文（init 读一次）
 local boff, blen = {}, {} -- 字 -> bucket 字节偏移 / 长度
@@ -189,7 +192,7 @@ local function analyze(next_candidate, env, st)
     local t = cand.start == start and cand._end == finish and cand.text
     local cnt = nil
     if type(t) == "string" and t ~= "" then
-      local fc = t:match("^" .. utf8.charpattern)
+      local fc = t:match(FIRST_PAT)
       if fc then cnt = bucket.map[fc] end
     end
     if cnt then
