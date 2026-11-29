@@ -30,6 +30,8 @@ const ID_TIMER_FLAG: usize = 1;
 const ID_TIMER_CLOCK: usize = 2;
 /// 当前页的轻量轮询（剪贴板页用来自动跟上 clipboard-cache.txt 的改动）
 const ID_TIMER_POLL: usize = 3;
+/// 「点窗口外面就收起」的鼠标轮询（本机 SetWindowPos/激活都不可靠，只能自己看光标）
+const ID_TIMER_CLICK: usize = 4;
 
 #[derive(Clone, Copy)]
 pub struct Fonts {
@@ -256,6 +258,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             SetTimer(Some(hwnd), ID_TIMER_CLOCK, 10_000, None);
             SetTimer(Some(hwnd), ID_TIMER_POLL, 1_500, None);
+            SetTimer(Some(hwnd), ID_TIMER_CLICK, 60, None);
             // 隐藏创建的窗口收不到 WM_SIZE（实测），必须自己取一次客户区，
             // 否则 viewport 一直是 0，首帧 paint 整个空白。
             a.viewport = client_rect(hwnd);
@@ -405,6 +408,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 app().clock = now_clock();
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            } else if wp.0 == ID_TIMER_CLICK {
+                // 只有「按下的位置在窗口矩形之外」才收起：
+                // WM_ACTIVATE 在本机经常根本不来（窗口没真正拿到激活），靠它判「点外面」不可靠，
+                // 所以 60ms 轮询一次鼠标左键 + 光标位置。窗口内部任意点击都不会关。
+                unsafe {
+                    if IsWindowVisible(hwnd).as_bool()
+                        && (GetAsyncKeyState(0x01) as u16) & 0x8000 != 0
+                    {
+                        let mut pt = POINT::default();
+                        let mut wr = RECT::default();
+                        if GetCursorPos(&mut pt).is_ok() && GetWindowRect(hwnd, &mut wr).is_ok() {
+                            let outside = pt.x < wr.left
+                                || pt.x >= wr.right
+                                || pt.y < wr.top
+                                || pt.y >= wr.bottom;
+                            if outside {
+                                conceal(hwnd);
+                            }
+                        }
+                    }
                 }
             } else if wp.0 == ID_TIMER_POLL {
                 // 当前页自己决定要不要重读文件（剪贴板页做 mtime 轮询）
