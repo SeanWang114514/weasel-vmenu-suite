@@ -17,6 +17,7 @@ patch:
   engine/processors:
     - lua_processor@*menu_processor
     - lua_processor@*select_character
+    - lua_processor@*smart_punct
     - ascii_composer
     - recognizer
     - key_binder
@@ -31,6 +32,9 @@ patch:
     - lua_translator@*lua_menu
 
   # 3) 滤镜：fuzzy_filter 必须排最前（要在 corrector 读取 ［拼音］ 注释之前拿到拼音）；
+  #         phrase_first（词组优先）排在 v_filter 之后、predict/pin_cand 之前：
+  #         先把词组整体提到最前，再让「预测词 / 用户置顶」压回第 1 位；
+  #         它是 long_word_filter 的超集，long_word 因此从链上撤掉；
   #         v 模式下压制普通中英文候选仍排最后
   engine/filters:
     - lua_filter@*fuzzy_filter
@@ -42,12 +46,61 @@ patch:
     - lua_filter@*predict_filter
     - lua_filter@*pin_cand_filter
     - lua_filter@*reduce_english_filter
+    - lua_filter@*en_gate
+    - lua_filter@*smart_punct_filter
     - simplifier@emoji
     - simplifier@traditionalize
     - lua_filter@*search@radical_pinyin
     - uniquifier
     - lua_filter@*menu_filter
-  # 腾讯/微信词库增强：仅调整词库权重与候选排序，保留 u 反查/笔画及 Lua 基础组件。
-  translator/initial_quality: 1.25
-  menu/page_size: 9
+
+  # 4) 引擎候选页容量：v5 符号面板需要 45 个槽位（9 个大栏槽位 + 36 个符号槽位）。
+  # 普通输入的显示数量仍由 lua/menu_filter.lua 按收起 9 项、展开 36 项限制。
+  menu/page_size: 45
   phrase_first/limit: 96
+  # 英文副翻译器只匹配完整拼写，避免 zai 被扩展为 Zaire 等前缀词。
+  melt_eng/enable_completion: false
+
+  # 固定语料中的常用单字只调整已有候选顺序，不改变词库或 v/u/fuzzy 链。
+  pin_cand_filter/+:
+    - "jian\t键"
+    - "github\tGitHub"
+
+  translator/enable_user_dict: true
+  translator/enable_sentence: true
+
+  # 部件拆字：uU 前缀改成单个 u（按 u 后直接输入部首拼音名）
+  # ★★ 2026-10-01 修复「u 部件拆字词库缺失」：正则原来只认 [a-z]，
+  #    而 radical_pinyin.dict.yaml 里 **59020 个码有 59012 个含撇号**
+  #    （好 = nv'zi、明 = ri'yue、江 = shui'gong），撇号过不了 [a-z]+ →
+  #    recognizer 不给 radical_lookup 打 tag → table_translator 一个候选都不出：
+  #    实测只有 8 个不带撇号的单音节码还能用（heng / yi / zhe / zhi / gou / wa / ling / abc）。
+  #    同时不带撇号的连写（nvzi / riyue）在字典里**根本不存在**，所以两种写法都查不到 ——
+  #    用户看到的就是「u 的词库缺了」。加上撇号即可。
+  #    注意 recognizer 要求整串匹配到结尾，所以用 [a-z']+（不要写得更严）。
+  radical_lookup/prefix: u
+  "recognizer/patterns/radical_lookup": "^u[a-z']+$"
+  # ★ 部件拆字的码是「精确码」，不需要前缀联想补全。
+  #   librime 的 enable_completion 默认 true → table_translator 走 LazyTableTranslation
+  #   的 predictive 分支 → prism_->ExpandSearch 对整棵子树做 BFS：
+  #   实测前缀 s 有 20522 个键、sh 有 16892 个键，于是打 us / ush 时每个键要遍历上万键
+  #   （这正是「u 卡顿」的主因）。关闭补全后走 prism_->GetValue 精确命中，O(1)。
+  radical_lookup/enable_completion: false
+  # ★★★ 修「u 部件拆字查不到词」的真正根因（2026-10-01 用 prismmeta 实测出来的）：
+  #   实测 radical_pinyin.prism.bin 的元数据：
+  #     alphabet      = "abcdefghijklmnopqrstuvwxyz"   ← 26 个字母，**没有撇号**
+  #     num_syllables = 59020
+  #   而 radical_pinyin.dict.yaml 有 59020 个不同的码，其中 59012 个含撇号
+  #   （好 = nv'zi、明 = ri'yue、江 = shui'gong）。librime 编译词典时用 Darts
+  #   双数组按 alphabet 建 trie，**撇号不在 alphabet 里 → 建 trie 时就被丢掉了**，
+  #   所以 prism 里实际存的 key 是「去掉撇号的连写」：nvzi / riyue / shuigong。
+  #   （把 59020 个码去掉撇号后剩 59009 个，11 个碰撞合并，与 num_syllables
+  #     同量级 —— 印证撇号在存储阶段就已消失。）
+  #   结论：查询时也必须把撇号删掉，否则 GetValue("nv'zi") 永远 MISS → 候选数 0。
+  #   上游 radical_pinyin.schema.yaml 的 algebra 第一条正是 `xform/'//`，这里补同一条。
+  #   安全性：rime_ice 里撇号本来就只是「手动切分音节」的提示符，删掉它不改变任何
+  #     拼音的可达性（ni'hao 与 nihao 本来都能出「你好」），对普通打字无副作用。
+  speller/algebra/+:
+    - "xform/'//"
+  # 智能标点配套：裸域名增强识别（google.com / 192.168.1.1 / a.b.c 原文上屏）
+  "recognizer/patterns/url": "^(www[.]|https?:|ftp[.:]|mailto:|file:).*$|^[a-z0-9]+([.][a-z0-9-]+)+.*$"

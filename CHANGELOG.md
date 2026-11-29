@@ -5,6 +5,8 @@
 
 ## 未发布
 
+- 新增 `Ctrl+Shift+1`（含 `Ctrl+Shift+!` 别名）在 melt_eng / rime_ice 两种方案之间切换，`Ctrl+Shift+5`（含 `Ctrl+Shift+%`）切换全半角，补齐上游「数字系列模式键」1~5；四条绑定放在 `default.custom.yaml` 的全局预设里，因此英文方案 melt_eng 里也能切回来。
+- 仓库自带配置与真机同步：`rime-sandbox/rime_ice.custom.yaml` 补回 `smart_punct`、`en_gate`、`smart_punct_filter`、`menu/page_size: 45`、`melt_eng/enable_completion: false`、`pin_cand_filter` 固定词、`radical_lookup` 与 `speller/algebra/+`（撇号）等真机在用配置。
 - 全拼方案新增 `Ctrl+Shift+2`（含 `Ctrl+Shift+@` 别名）切换中英文；`Shift+Space` 全半角与既有 `Ctrl+Shift+3/4` 不受影响。
 - 仓库默认联想逻辑与本机一致：只调整候选顺序，保留原有权重。
 - 全拼方案可用 `Shift+Space` 切换全角和半角；普通空格仍用于选词。
