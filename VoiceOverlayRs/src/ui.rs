@@ -864,7 +864,7 @@ impl Win {
             return None;
         }
         let hwnd = match CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
             cls,
             windows::core::w!("voice-pill"),
             WS_POPUP,

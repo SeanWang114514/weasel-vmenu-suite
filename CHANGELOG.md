@@ -12,6 +12,7 @@
 - 按下 `v1` 打开设置窗口时固定摆到当前显示器工作区**最上方**、水平居中（原来用 `CW_USEDEFAULT`，出现在屏幕中间或上次的位置）。
 - **只有点窗口外面才收起**：窗口内部（卡片空白、状态条、标签栏空处、列表右侧留白）怎么点都不会关闭，只有「左键按下」并切到别的程序窗口时才隐藏；输入法候选窗、焦点抖动不算。
 - **修复窗口整块空白（只有白底和标题栏）**：隐藏创建的窗口收不到 `WM_SIZE`，`viewport` 一直是 0，首帧 `paint` 画了个空。现在 `WM_CREATE` 主动取一次客户区，`paint` 里再兜底一次。
+- **修复悬浮球（语音胶囊）看不见**：胶囊窗口创建时只带了 `WS_EX_LAYERED|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE`，靠运行时 `SetWindowPos(HWND_TOPMOST)` 抬层级——本机该调用返回成功但 `TOPMOST` 位不落地（实测 `exstyle` 恒为 0x08080080），于是录音/提示胶囊全画在 Chrome 底下。创建时直接加 `WS_EX_TOPMOST`，实测 `exstyle` = 0x08080088、z 序排到前台 Chrome 之上。
 - **修复窗口被 Chrome 等前台窗口整块盖住（按 v1 像没反应）**：创建时加 `WS_EX_TOPMOST`，弹出时 `AttachThreadInput` + 模拟 ALT 抬起抢前台再 `SetForegroundWindow`，实测 `exstyle` 0x108、`foreground` 为本窗口。
 
 ### 新功能 · 数字常用语（裸打 131 直接出完整常用词）
