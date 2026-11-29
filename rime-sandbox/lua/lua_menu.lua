@@ -2,7 +2,13 @@
 -- 只在 v 相关模式下产出候选；普通输入直接 return，零开销。
 local core = require("vmenu_core")
 
-local ZW = "\226\128\139" -- U+200B，用于操作行占位（点错也不会往文档里写可见字符）
+local ZW = "\226\128\139" -- U+200B：占位符（前端补丁按它识别大栏行，见 HorizontalLayout.cpp）
+local TAB_TEXT = {
+  ["常用字符"] = "常用字符",
+  ["符号"] = "符号",
+  ["希腊字符"] = "希腊字符",
+  ["颜文字"] = "颜文字",
+}
 
 local function cand(seg, t, text, comment, quality)
   local c = Candidate(t, seg.start, seg._end, text, comment or "")
@@ -43,7 +49,7 @@ local function yield_menu(seg)
   yield(item(seg, "vmenu", "设置", "图形窗口"))
   yield(item(seg, "vmenu", "剪贴板", "历史"))
   yield(item(seg, "vmenu", "快捷输入", "计算 · 日期"))
-  yield(item(seg, "vmenu", "常用语（f 输入数字编码）", "快捷内容"))
+  yield(item(seg, "vmenu", "常用语", "快捷内容"))
   -- [符号面板] v5：新面板（大栏 + 4×9 小栏，按 5 进入）；
   -- 原来的「原符号」顺延为第 6 项（内部仍 = 选中后 set_raw + 回到 v，行为不变）。
   yield(item(seg, "vmenu", "符号面板", "字符 · 颜文字"))
@@ -52,7 +58,7 @@ end
 
 -- ===== 符号面板（编码 vpick，v 菜单第 5 项）=====
 -- 窗口 = 1 行大栏 + 4 行小栏（服务端 grid_cols=9）：
---   第 1 行：4 个大栏 + 5 个零宽占位空格 → 正好 9 格，大栏独占最上面一行；
+--   第 1 行：4 个大栏 + 5 个全角空格占位 → 正好 9 个固定宽度槽位，大栏独占最上面一行；
 --   第 2-5 行：当前大栏的 36 个（本函数按页码切片，翻页由 page_next 换这一片）。
 -- 高亮 / 方向键导航 / 数字键全在服务端补丁里（RimeWithWeasel.cpp 的 vpick 分支），
 -- Lua 只负责产出「当前大栏 + 当前页」的候选。
@@ -68,10 +74,10 @@ local function yield_pick(seg, ctx)
   local slot = 0
   -- 第 1 行：大栏（就是数据表里的 4 个名字，无注释）
   for i = 1, #sym.TABS do
-    yield(pick_item(seg, "vsym", sym.TABS[i], "", slot))
+    yield(pick_item(seg, "vsym", TAB_TEXT[sym.TABS[i]] or sym.TABS[i], "", slot))
     slot = slot + 1
   end
-  -- 占位空格：补齐 9 格；grid_2d=3 的标签算法会在这些格上画空格序号
+  -- 占位空格：补齐 9 格；使用全角空格保证横向布局实际占列，不让小栏候选挤上来
   for _ = 1, 9 - #sym.TABS do
     yield(pick_item(seg, "vsym", ZW, "", slot))
     slot = slot + 1

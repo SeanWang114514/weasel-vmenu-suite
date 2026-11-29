@@ -1,0 +1,8 @@
+# 候选方格列数设置（由 VMenuSettings.exe 的「设置与缓存」页写入）
+# cols_collapsed = 没有展开栏（单行）时一行显示几个候选
+# cols_expanded  = 按 ↓ 展开后每行显示几个候选
+# 取值范围 1..20；缺键或非法值一律用默认（collapsed=9 / expanded=9）。
+# 改完最迟 1 秒生效（服务端与 lua 各自 1 秒 TTL 缓存）。
+cols_collapsed=9
+cols_expanded=9
+

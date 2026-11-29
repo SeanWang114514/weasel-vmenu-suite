@@ -1,21 +1,23 @@
 @echo off
 chcp 65001 >nul
-rem Start (or restart) the voice-input floating pill (hold Ctrl+Win to talk).
-rem ASCII-only on purpose: cmd.exe decodes .bat with the active code page.
-rem The overlay is a standalone pythonw process; it never touches the IME.
-powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='pythonw.exe'\" | Where-Object { $_.CommandLine -like '*voice-overlay.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"
-powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='VoiceOverlay.exe'\" | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"
-if exist "%~dp0VoiceOverlay.exe" (
-  start "" "%~dp0VoiceOverlay.exe"
-  echo Voice overlay started. HOLD Ctrl+Win to talk, RELEASE to send.
-  goto :eof
-)
-where pythonw >nul 2>nul
-if not errorlevel 1 (
-  for /f "delims=" %%p in ('where pythonw 2^>nul') do (
-    start "" "%%p" "%~dp0voice-overlay.py"
-    echo Voice overlay started. HOLD Ctrl+Win to talk, RELEASE to send.
-    goto :eof
+rem Share the settings window's restart path; no WMI/CIM query is needed.
+if exist "%~dp0VMenuSettings.exe" (
+  "%~dp0VMenuSettings.exe" --restart-overlay --rime "%~dp0."
+  if errorlevel 1 (
+    echo [ERROR] Voice overlay did not start. See voice-overlay-launch.log.
+    exit /b 1
   )
+  echo Voice overlay ready. HOLD your voice hotkey to talk, RELEASE to send.
+  exit /b 0
 )
-echo [warn] VoiceOverlay.exe / pythonw not found - voice overlay not started.
+rem Minimal source-only fallback; the overlay enforces its own single instance.
+if exist "%~dp0VoiceOverlay.exe" (
+  start "" /d "%~dp0" "%~dp0VoiceOverlay.exe"
+  exit /b 0
+)
+for /f "delims=" %%p in ('where pythonw 2^>nul') do (
+  start "" /d "%~dp0" "%%p" "%~dp0voice-overlay.py"
+  exit /b 0
+)
+echo [ERROR] VoiceOverlay.exe / pythonw not found - voice overlay not started.
+exit /b 1

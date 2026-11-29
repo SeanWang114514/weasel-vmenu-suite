@@ -240,6 +240,7 @@ function M.func(input, env)
     end
     return
   end
+
   for _, idx in ipairs(plan.order) do
     local c = st.buf[idx]
     if c ~= nil then

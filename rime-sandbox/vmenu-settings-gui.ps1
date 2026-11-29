@@ -1175,6 +1175,12 @@ function Save-MyDict {
     $lines += "$($x.e.Word)`t$($x.e.Pinyin)`t$($x.e.Weight)"
   }
   [IO.File]::WriteAllLines($MYDICT_PATH, $lines, $UTF8)
+  # Rime 的自动部署检测只扫描用户目录顶层，不递归 cn_dicts。
+  # 仅更新主词典时间戳，让下次部署/启动能发现个人词库已修改。
+  $mainDictPath = Join-Path $RimeDir 'rime_ice.dict.yaml'
+  if (Test-Path -LiteralPath $mainDictPath) {
+    [IO.File]::SetLastWriteTimeUtc($mainDictPath, [DateTime]::UtcNow)
+  }
 }
 
 # ---------------------------------------------------------------------------
@@ -2148,8 +2154,8 @@ $btnDictWeight.Add_Click({
   $ent.Weight = $tmp
   Save-MyDict @($script:mydict)
   Refresh-MyDictList
-  Set-DictTip ('“' + $ent.Word + '”权重已改为 ' + $tmp + '，保存在：' + $MYDICT_PATH) $true
-  $statusLabel.Text = '已更新 “' + $ent.Word + '” 的权重'
+  Set-DictTip ('“' + $ent.Word + '”权重已保存为 ' + $tmp + '，重新部署输入法后生效。') $true
+  $statusLabel.Text = '已更新 “' + $ent.Word + '” 的权重 · 记得重新部署后生效'
 })
 
 $btnDictDelete.Add_Click({

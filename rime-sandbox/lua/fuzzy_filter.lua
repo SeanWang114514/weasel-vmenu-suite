@@ -221,6 +221,13 @@ function M.func(input, env)
     return
   end
 
+  -- 模糊规则只涉及 n/ng 韵尾；输入不含 n/g 时不可能模糊命中，
+  -- 直接流式放行，避免无谓地收集完整候选流。
+  if not raw:find("[ng]", 1) then
+    for cand in input:iter() do yield(cand) end
+    return
+  end
+
   if not master then
     -- 总开关关：仅模糊命中的丢弃，其余保持原序流式放行
     for cand in input:iter() do

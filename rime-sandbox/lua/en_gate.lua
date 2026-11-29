@@ -14,11 +14,10 @@ en_gate —— 中文模式下的「英文候选」开关
   3. 候选类型不是 v 功能菜单的类型（vmenu/vclip/vfav/vset/vact/vqi —— 剪贴板
      里存了一段英文时，v→2 的列表照常显示，不会被误杀）。
 
-实现约束（本机 Weasel 0.17.4 的 librime-lua 实测）：
-  * 循环内直接 yield 会让翻译对象提前失效，滤镜被放弃（fail-open）→ 开关失效。
-    因此与 fuzzy_filter 同构：循环内只收集、循环结束后统一 yield。
-  * 迭代器按 generic-for 语义显式调用 f(state, ctrl)，终止（nil/异常）均 pcall 兜住。
-  * 异常一律保守保留候选，绝不影响正常输入。
+实现约束（本机 Weasel 0.17.4 的 librime-lua）：
+  * 与 fuzzy_filter 一致，使用 input:iter() 顺序流式放行/过滤；不要手动调用
+    底层迭代器函数，也不要在 yield 后继续复用已失效的候选对象。
+  * 单条候选的判定用 pcall 兜底；异常一律保守保留，绝不影响正常输入。
 
 开关文件：<用户目录>\candidate-settings.txt
   en_candidates=true|false（文件缺失/字段缺失 = true，即保持雾凇原生行为）
@@ -82,28 +81,15 @@ function M.func(input, env)
     return
   end
 
-  -- 关：收集模式（见头部「实现约束」）
-  local okIt, it, istate = pcall(function() return input:iter() end)
-  if not okIt or type(it) ~= "function" then
-    for cand in input:iter() do yield(cand) end
-    return
-  end
-  local keep = {}
-  local ctrl = nil
-  while true do
-    local okn, cand = pcall(it, istate, ctrl)
-    if not okn or cand == nil then break end
-    ctrl = cand
+  -- 关：流式过滤，避免先收集完整候选流
+  for cand in input:iter() do
     local okc, drop = pcall(function()
       return (not is_vmenu_type(cand.type)) and looks_english(cand.text)
     end)
-    if okc and drop then
-      -- 纯英文候选：隐藏（不进 keep）
-    else
-      keep[#keep + 1] = cand      -- 判定出错时保守保留
+    if not okc or not drop then
+      yield(cand)                 -- 判定出错时保守保留
     end
   end
-  for i = 1, #keep do yield(keep[i]) end
 end
 
 return M
